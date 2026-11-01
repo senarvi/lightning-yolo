@@ -560,7 +560,8 @@ class DistributionalDistanceLoss:
         target_scores = preds.class_logits.new_zeros(batch_size, num_preds, num_classes)
         assignment_weights = matching.assignment_weights.to(target_scores.dtype)
         if matching.target_labels.ndim == 2:
-            labels = matching.target_labels.clamp(max=num_classes - 1).unsqueeze(-1)
+            # Some implementations of scatter_() require int64 indices.
+            labels = matching.target_labels.to(torch.int64).clamp(max=num_classes - 1).unsqueeze(-1)
             target_scores.scatter_(2, labels, 1.0)
         else:
             target_scores = matching.target_labels.to(target_scores.dtype)
