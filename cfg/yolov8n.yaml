@@ -19,6 +19,9 @@ trainer:
       init_args:
         decay: 0.9999
         warmup_updates: 2000.0
+    - class_path: lightning.pytorch.callbacks.Timer
+      init_args:
+        interval: step
     - class_path: lightning.pytorch.callbacks.ModelCheckpoint
       init_args:
         dirpath: runs/yolov8n/checkpoints

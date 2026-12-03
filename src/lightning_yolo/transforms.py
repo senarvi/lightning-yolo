@@ -347,9 +347,7 @@ class MixUp:
         if primary.image.shape != other.image.shape:
             raise ValueError(f"MixUp images must match, got {primary.image.shape} and {other.image.shape}.")
         ratio = float(np.random.beta(self.alpha, self.alpha))
-        image = (primary.image.astype(np.float32) * ratio + other.image.astype(np.float32) * (1.0 - ratio)).astype(
-            np.uint8
-        )
+        image = cv2.addWeighted(primary.image, ratio, other.image, 1.0 - ratio, 0.0)
         boxes = np.concatenate((primary.boxes, other.boxes), axis=0)
         labels = np.concatenate((primary.labels, other.labels), axis=0)
         return Sample(image, boxes, labels)
@@ -420,7 +418,7 @@ class RandomHorizontalFlip:
         """
         if random.random() >= self.probability:
             return sample
-        image = np.ascontiguousarray(sample.image[:, ::-1])
+        image = cv2.flip(sample.image, 1)
         width = image.shape[1]
         boxes = sample.boxes
         if boxes.size:

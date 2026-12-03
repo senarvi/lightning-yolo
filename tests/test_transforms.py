@@ -88,10 +88,12 @@ def test_random_hsv() -> None:
 
 
 def test_random_horizontal_flip() -> None:
-    sample = Sample(np.zeros((4, 8, 3), dtype=np.uint8), np.array([[1.0, 1.0, 3.0, 3.0]], np.float32), np.array([2]))
+    image = np.arange(4 * 8 * 3, dtype=np.uint8).reshape(4, 8, 3)
+    sample = Sample(image, np.array([[1.0, 1.0, 3.0, 3.0]], np.float32), np.array([2]))
 
     result = RandomHorizontalFlip(probability=1.0)(sample)
 
+    np.testing.assert_array_equal(result.image, image[:, ::-1])
     np.testing.assert_allclose(result.boxes, np.array([[5.0, 1.0, 7.0, 3.0]], np.float32))
     np.testing.assert_array_equal(result.labels, sample.labels)
 
