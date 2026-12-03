@@ -77,18 +77,20 @@ def anchor_points_and_strides(feature_maps: Sequence[Tensor], image_size: Tensor
         if feature_map.ndim != 4:
             raise ValueError(f"Feature maps must be shaped [B, C, H, W], got {tuple(feature_map.shape)}.")
         height, width = feature_map.shape[-2:]
-        feature_image_size = image_size.to(device=feature_map.device, dtype=feature_map.dtype)
-        stride_xy = feature_image_size / torch.tensor(
-            [width, height], device=feature_map.device, dtype=feature_map.dtype
+        # On large grids, float16 and bfloat16 can round neighboring half-cell centers to the same coordinate.
+        geometry_dtype: torch.dtype = (
+            torch.float32 if feature_map.dtype in (torch.float16, torch.bfloat16) else feature_map.dtype
         )
+        feature_image_size = image_size.to(device=feature_map.device, dtype=geometry_dtype)
+        stride_xy = feature_image_size / torch.tensor([width, height], device=feature_map.device, dtype=geometry_dtype)
         if not torch.compiler.is_compiling() and not torch.isclose(stride_xy[0], stride_xy[1]):
             raise ValueError(
                 f"Feature map stride must match in x and y, got {stride_xy[0].item()} and {stride_xy[1].item()}."
             )
 
         y_coords, x_coords = torch.meshgrid(
-            torch.arange(height, device=feature_map.device, dtype=feature_map.dtype) + 0.5,
-            torch.arange(width, device=feature_map.device, dtype=feature_map.dtype) + 0.5,
+            torch.arange(height, device=feature_map.device, dtype=geometry_dtype) + 0.5,
+            torch.arange(width, device=feature_map.device, dtype=geometry_dtype) + 0.5,
             indexing="ij",
         )
         level_points = torch.stack((x_coords, y_coords), dim=-1).reshape(-1, 2)

@@ -64,6 +64,16 @@ def test_anchor_points_and_strides() -> None:
     torch.testing.assert_close(points, expected_points)
     torch.testing.assert_close(strides, torch.tensor([[8.0], [8.0], [8.0], [8.0], [16.0]], dtype=torch.float64))
 
+    low_precision_map = torch.empty((1, 1, 300, 300), dtype=torch.bfloat16)
+    low_precision_points, low_precision_strides = anchor_points_and_strides(
+        [low_precision_map], torch.tensor([300.0, 300.0])
+    )
+    expected_x = torch.arange(300, dtype=torch.float32) + 0.5
+    assert low_precision_points.dtype == torch.float32
+    assert torch.equal(low_precision_points[:300, 0], expected_x)
+    assert low_precision_points[:300, 0].unique().numel() == 300
+    torch.testing.assert_close(low_precision_strides, torch.ones((90_000, 1)))
+
 
 def test_distance_offsets_to_boxes() -> None:
     anchor_points = torch.tensor([[2.0, 3.0], [5.0, 7.0]])

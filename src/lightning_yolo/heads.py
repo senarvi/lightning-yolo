@@ -785,8 +785,15 @@ def create_prior_shape_detection_head_with_aux(
     Returns:
         A multi-level detection head containing parallel lead and auxiliary layers.
 
+    Raises:
+        ValueError: If task-aligned matching is requested for the auxiliary head.
+
     """
     matching = matching or MatchingConfig()
+    if matching.algorithm == "tal":
+        raise ValueError(
+            "Auxiliary detection heads do not support task-aligned matching ('tal'). Use 'simota' instead."
+        )
 
     def create_layers(layer_matching: MatchingConfig) -> list[PriorShapeDetectionLayer]:
         return [

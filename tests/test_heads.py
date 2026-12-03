@@ -99,11 +99,11 @@ def test_distributional_distance_detection_head_predict(dtype: torch.dtype) -> N
         dtype: Autocast dtype used for the learned prediction branches.
 
     """
-    head = DistributionalDistanceDetectionHead([8, 8, 8], num_classes=2, num_dfl_bins=4, strides=(4.0, 8.0, 16.0))
+    head = DistributionalDistanceDetectionHead([8, 8, 8], num_classes=2, num_dfl_bins=4, strides=(8.0, 16.0, 32.0))
 
     assert len(head.box_branches) == 3
     assert len(head.class_branches) == 3
-    assert head.matching_func.min_candidate_box_size == 8.0
+    assert head.matching_func.min_candidate_box_size == 16.0
     for box_branch, class_branch in zip(head.box_branches, head.class_branches, strict=True):
         assert box_branch[-1].out_channels == 16
         assert class_branch[-1].out_channels == 2
