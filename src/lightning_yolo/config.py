@@ -41,6 +41,7 @@ class MatchingConfig:
         tal_topk: The "tal" algorithm selects up to this many top candidates per target.
         tal_alpha: Exponent for the class confidence in the TAL alignment metric.
         tal_beta: Exponent for the IoU in the TAL alignment metric.
+        tal_min_candidate_box_size: Minimum width and height in pixels of the search box used to select TAL candidates.
         ignore_bg_threshold: If a predictor is not responsible for predicting any target, but the corresponding anchor
             has IoU with some target greater than this threshold, the predictor is not taken into account when
             calculating the confidence loss. When ``None``, native architectures use 0.7 and Darknet configurations
@@ -55,6 +56,7 @@ class MatchingConfig:
     tal_topk: int = 10
     tal_alpha: float = 0.5
     tal_beta: float = 6.0
+    tal_min_candidate_box_size: float = 16.0
     ignore_bg_threshold: float | None = None
 
     def with_defaults(self) -> MatchingConfig:

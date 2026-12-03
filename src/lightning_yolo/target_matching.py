@@ -278,7 +278,7 @@ def _tal_match(
 
     For each target, this method considers only anchors whose center point is inside the target box, ranks them using
     the TAL alignment score, and marks the ``topk`` highest-scoring anchors as matched. If an anchor is selected by
-    more than one target, it is assigned to the target with the highest IoU.
+    more than one target, it is assigned to the selecting target with the highest IoU.
 
     Args:
         align_metric: ``[batch_size, N, max_targets]`` alignment scores.
@@ -316,9 +316,9 @@ def _tal_match(
     matching_matrix = torch.zeros_like(align_metric, dtype=torch.bool)
     matching_matrix.scatter_(1, idx, val)
 
-    # If there is more than one match for some prediction, match it with the target that has the highest IoU.
+    # If there is more than one match for some prediction, keep only the best target based on IoU.
     multiple = matching_matrix.sum(dim=2) > 1  # [batch_size, N]
-    best_targets = ious.argmax(dim=2, keepdim=True)
+    best_targets = ious.masked_fill(~matching_matrix, -torch.inf).argmax(dim=2, keepdim=True)
     best_matches = torch.zeros_like(matching_matrix).scatter_(2, best_targets, True)
     matching_matrix = torch.where(multiple.unsqueeze(-1), best_matches, matching_matrix)
 
@@ -589,8 +589,9 @@ class TALMatching:
     """Selects which anchors are used to predict each target using task-aligned matching.
 
     This matcher uses the same alignment idea as Ultralytics YOLOv8 TAL: class confidence and IoU are combined into a
-    task-aligned score. For each target, top-k anchors by alignment score are selected from anchors whose center point
-    is inside the target box.
+    task-aligned score. For each target, the top-k predictions (by the alignment score) are selected from those whose
+    anchor point lies inide the target box (possibly expanded to the minimum candidate box size). The original target
+    box is used to calculate overlaps and regression targets.
 
     Task-aligned matching selects the top candidates across all feature levels at once, so it is global: native
     architectures prepare the concatenated predictions and anchor points in their detection head before calling this
@@ -609,6 +610,8 @@ class TALMatching:
             exceeds this threshold. Defaults to 1.0, meaning that every non-foreground point is supervised as
             background.
         eps: Small constant added to the denominator when normalizing the alignment weights.
+        min_candidate_box_size: Minimum width and height in pixels of the search box used to select candidate anchors.
+            Defaults to 16 pixels.
 
     """
 
@@ -620,10 +623,12 @@ class TALMatching:
         overlap_func: Callable[[Tensor, Tensor], Tensor] = complete_box_iou,
         ignore_bg_threshold: float = 1.0,
         eps: float = 1e-9,
+        min_candidate_box_size: float = 16.0,
     ) -> None:
         self.topk = topk
         self.alpha = alpha
         self.beta = beta
+        self.min_candidate_box_size = min_candidate_box_size
         self.overlap_func = overlap_func
         self.ignore_bg_threshold = ignore_bg_threshold
         self.eps = eps
@@ -728,8 +733,13 @@ class TALMatching:
             )
 
         target_boxes = target_boxes.to(pred_boxes.dtype)
-        lt = anchor_points[:, None, :] - target_boxes[None, :, :2]
-        rb = target_boxes[None, :, 2:] - anchor_points[:, None, :]
+
+        # Pad the edges rather than recomputing the boxes, so edges that need no padding stay exact.
+        padding = (self.min_candidate_box_size - (target_boxes[:, 2:] - target_boxes[:, :2])).clamp(min=0) / 2
+        candidate_boxes = torch.cat((target_boxes[:, :2] - padding, target_boxes[:, 2:] + padding), dim=-1)
+
+        lt = anchor_points[:, None, :] - candidate_boxes[None, :, :2]
+        rb = candidate_boxes[None, :, 2:] - anchor_points[:, None, :]
         inside_selector = torch.cat((lt, rb), dim=-1).amin(dim=-1) > 0.0
         overlaps = self.overlap_func(pred_boxes, target_boxes).clamp(min=0)
         class_scores = _probability_of_labels(pred_probs, target_labels)

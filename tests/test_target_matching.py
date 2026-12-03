@@ -63,17 +63,39 @@ def test_sim_ota_match() -> None:
     assert matched_targets[1] == 0
 
 
-def test_tal_match() -> None:
-    align_metric = torch.tensor([[0.2, 0.9], [0.8, 0.1], [0.7, 0.6]])
-    ious = torch.tensor([[0.3, 0.8], [0.9, 0.2], [0.5, 0.7]])
-    inside_selector = torch.tensor([[True, True], [True, False], [True, True]])
+@pytest.mark.parametrize(
+    ("align_metric", "inside_selector"),
+    [
+        # Target 2 contains prediction 0, but ranks prediction 1 higher.
+        (
+            torch.tensor([[0.9, 0.8, 0.6], [0.1, 0.2, 0.7], [0.3, 0.4, 0.5]]),
+            torch.ones((3, 3), dtype=torch.bool),
+        ),
+        # Target 2 ranks prediction 0 higher, but prediction 0 is outside the target.
+        (
+            torch.tensor([[0.9, 0.8, 0.9], [0.1, 0.2, 0.7], [0.3, 0.4, 0.5]]),
+            torch.tensor([[True, True, False], [True, True, True], [True, True, True]]),
+        ),
+    ],
+    ids=["outranked", "outside"],
+)
+def test_tal_match(align_metric: torch.Tensor, inside_selector: torch.Tensor) -> None:
+    # Targets 0 and 1 select prediction 0, and target 2 selects prediction 1. Prediction 0 overlaps target 2 the most,
+    # but target 2 didn't select it, so prediction 0 is assigned to target 1, the selecting target with the highest IoU.
+    # No target selects prediction 2.
+    ious = torch.tensor([[0.5, 0.6, 0.9], [0.2, 0.3, 0.8], [0.4, 0.1, 0.3]])
     pred_mask, target_selector, assignment_weights = _tal_match(
-        align_metric.unsqueeze(0), ious.unsqueeze(0), inside_selector.unsqueeze(0), torch.tensor([[True, True]]), topk=1
+        align_metric.unsqueeze(0),
+        ious.unsqueeze(0),
+        inside_selector.unsqueeze(0),
+        torch.tensor([[True, True, True]]),
+        topk=1,
     )
 
     assert torch.equal(pred_mask[0], torch.tensor([True, True, False]))
-    assert torch.equal(target_selector[0][pred_mask[0]], torch.tensor([1, 0]))
-    assert assignment_weights.sum().item() == pytest.approx(1.7)
+    assert torch.equal(target_selector[0][pred_mask[0]], torch.tensor([1, 2]))
+    # Each target has only one match, so the weight of a matched prediction is its IoU with the target.
+    torch.testing.assert_close(assignment_weights[0], torch.tensor([0.6, 0.8, 0.0]))
 
 
 def test_probability_of_labels() -> None:
@@ -154,12 +176,13 @@ def test_sim_ota_matching_pools_levels() -> None:
 
 
 def test_tal_matching() -> None:
-    matcher = TALMatching(topk=1, alpha=0.5, beta=6.0)
-    top5_matcher = TALMatching(topk=5, alpha=0.5, beta=6.0)
-    top10_matcher = TALMatching(topk=10, alpha=0.5, beta=6.0)
+    matcher = TALMatching(topk=1, alpha=0.5, beta=6.0, min_candidate_box_size=0.0)
+    top5_matcher = TALMatching(topk=5, alpha=0.5, beta=6.0, min_candidate_box_size=0.0)
+    top10_matcher = TALMatching(topk=10, alpha=0.5, beta=6.0, min_candidate_box_size=0.0)
 
     one_target_boxes = torch.tensor([[0.0, 0.0, 4.0, 4.0]])
     one_target = {"boxes": one_target_boxes, "labels": torch.tensor([0], dtype=torch.int64)}
+    empty_targets = {"boxes": torch.empty((0, 4)), "labels": torch.empty(0, dtype=torch.int64)}
     two_inside_points = torch.tensor([[1.0, 1.0], [3.0, 3.0]])
     two_identical_boxes = torch.tensor([[[[0.0, 0.0, 4.0, 4.0]], [[0.0, 0.0, 4.0, 4.0]]]])
     two_point_preds = {
@@ -202,42 +225,34 @@ def test_tal_matching() -> None:
     assert not clamp_result.target_labels.requires_grad
 
     # Only points strictly inside the target box can become foreground.
+    five_point_preds = {
+        "boxes": torch.tensor([[[[0.0, 0.0, 4.0, 4.0]]]]).expand(1, 5, 1, 4).clone(),
+        "confidences": torch.ones((1, 5, 1)),
+        "classprobs": torch.full((1, 5, 1, 1), 8.0),
+    }
     inside_result = top5_matcher(
-        [
-            {
-                "boxes": torch.tensor([[[[0.0, 0.0, 4.0, 4.0]]]]).expand(1, 5, 1, 4).clone(),
-                "confidences": torch.ones((1, 5, 1)),
-                "classprobs": torch.full((1, 5, 1, 1), 8.0),
-            }
-        ],
+        [five_point_preds],
         pack_targets([one_target]),
         anchor_points=torch.tensor([[0.0, 2.0], [2.0, 0.0], [4.0, 2.0], [2.0, 4.0], [2.0, 2.0]]),
     )
     torch.testing.assert_close(inside_result.foreground, torch.tensor([[False, False, False, False, True]]))
     assert torch.equal(inside_result.background, ~inside_result.foreground)
 
+    # A real (non-padded) target with no points inside it must yield only background and finite, zero weights. This
+    # guards the normalization by the target's best alignment score, which is zero when the target has no matches.
+    no_inside_result = top5_matcher(
+        [five_point_preds],
+        pack_targets([one_target]),
+        anchor_points=torch.tensor([[10.0, 10.0], [12.0, 8.0], [6.0, 6.0], [-1.0, 2.0], [2.0, -1.0]]),
+    )
+    assert not no_inside_result.foreground.any()
+    assert no_inside_result.background.all()
+    torch.testing.assert_close(no_inside_result.assignment_weights, torch.zeros((1, 5)))
+
     # When there are fewer valid points than top-k, every valid point is selected.
     topk_result = top10_matcher([two_point_preds], pack_targets([one_target]), anchor_points=two_inside_points)
     torch.testing.assert_close(topk_result.foreground, torch.tensor([[True, True]]))
     torch.testing.assert_close(topk_result.assignment_weights, torch.ones((1, 2)))
-
-    # A real (non-padded) target with no points inside it must yield only background and finite, zero weights. This
-    # guards the normalization by the target's best alignment score, which is zero when the target has no matches.
-    no_inside_result = top5_matcher(
-        [
-            {
-                "boxes": torch.tensor([[[[0.0, 0.0, 4.0, 4.0]]]]).expand(1, 3, 1, 4).clone(),
-                "confidences": torch.ones((1, 3, 1)),
-                "classprobs": torch.full((1, 3, 1, 1), 8.0),
-            }
-        ],
-        pack_targets([one_target]),
-        anchor_points=torch.tensor([[10.0, 10.0], [12.0, 8.0], [6.0, 6.0]]),
-    )
-    assert not no_inside_result.foreground.any()
-    assert no_inside_result.background.all()
-    torch.testing.assert_close(no_inside_result.assignment_weights, torch.zeros((1, 3)))
-    assert torch.isfinite(no_inside_result.assignment_weights).all()
 
     # Ranking should follow complete IoU (not plain IoU) when selecting candidates.
     ranking_pred_boxes = torch.tensor([[[-4.0, -4.0, 2.0, 4.0], [1.5, 1.5, 2.5, 2.5]]])
@@ -252,7 +267,7 @@ def test_tal_matching() -> None:
     assert complete_overlaps[1] > complete_overlaps[0]
     torch.testing.assert_close(ranking_result.foreground, torch.tensor([[False, True]]))
 
-    # If one prediction is eligible for multiple targets, resolve it by best overlap target.
+    # If multiple targets select the same prediction, it's assigned to the target with the best overlap.
     conflicting_targets = {
         "boxes": torch.tensor([[0.0, 0.0, 4.0, 4.0], [0.0, 0.0, 6.0, 6.0]]),
         "labels": torch.tensor([0, 1], dtype=torch.int64),
@@ -272,43 +287,45 @@ def test_tal_matching() -> None:
     assert conflict_result.target_labels.item() == 0
     torch.testing.assert_close(conflict_result.target_boxes[0, 0], conflicting_targets["boxes"][0])
 
-
-def test_tal_matching_empty_targets() -> None:
-    matcher = TALMatching(topk=1, alpha=0.5, beta=6.0)
-
-    empty_targets = {"boxes": torch.empty((0, 4)), "labels": torch.empty(0, dtype=torch.int64)}
-    one_target = {"boxes": torch.tensor([[0.0, 0.0, 4.0, 4.0]]), "labels": torch.tensor([0], dtype=torch.int64)}
-
-    # Empty targets should mark everything as background with zero assignment weight.
-    empty_result = matcher(
-        [
-            {
-                "boxes": torch.tensor([[[[0.0, 0.0, 1.0, 1.0]]]]),
-                "confidences": torch.zeros((1, 1, 1)),
-                "classprobs": torch.zeros((1, 1, 1, 2)),
-            }
-        ],
-        pack_targets([empty_targets]),
-        anchor_points=torch.tensor([[0.5, 0.5]]),
-    )
-    assert not empty_result.foreground.any()
-    assert empty_result.background.all()
-    assert empty_result.assignment_weights.sum() == 0
-
-    # Batched matching should handle mixed non-empty and empty images.
-    mixed_batch_preds = {
-        "boxes": torch.tensor([[[[0.0, 0.0, 4.0, 4.0]], [[5.0, 5.0, 8.0, 8.0]]]]),
-        "confidences": torch.ones((1, 2, 1)),
-        "classprobs": torch.full((1, 2, 1, 1), 8.0),
-    }
+    # An image without targets is entirely background with zero assignment weight, even when batched together with an
+    # image that has targets.
     mixed_batch_result = matcher(
-        [mixed_batch_preds, mixed_batch_preds],
+        [two_point_preds, two_point_preds],
         pack_targets([one_target, empty_targets]),
         anchor_points=torch.tensor([[2.0, 2.0], [6.0, 6.0]]),
     )
     torch.testing.assert_close(mixed_batch_result.foreground[0], torch.tensor([True, False]))
     assert not mixed_batch_result.foreground[1].any()
     assert mixed_batch_result.background[1].all()
+    assert mixed_batch_result.assignment_weights[1].sum() == 0
+
+
+@pytest.mark.parametrize(
+    ("min_candidate_box_size", "expected_foreground"),
+    [(0.0, [True, False, False]), (16.0, [True, True, False])],
+)
+def test_tal_matching_min_candidate_box_size(min_candidate_box_size: float, expected_foreground: list[bool]) -> None:
+    matcher = TALMatching(min_candidate_box_size=min_candidate_box_size)
+    # The target box is wide enough, so only its height is expanded. Its left edge is one float32 step left of x=4.
+    target_boxes = torch.tensor([[4.0, 5.0, 36.0, 8.0]])
+    target_boxes[0, 0] = torch.nextafter(target_boxes[0, 0], torch.tensor(0.0))
+    preds = {
+        "boxes": target_boxes.expand(1, 3, 1, 4).clone(),
+        "confidences": torch.ones((1, 3, 1)),
+        "classprobs": torch.full((1, 3, 1, 1), 8.0),
+    }
+    # The first point is just inside the target box. The second point is outside the target box, but inside the
+    # 16-pixel high search box centered at the target. The third point is outside both.
+    result = matcher(
+        [preds],
+        pack_targets([{"boxes": target_boxes, "labels": torch.tensor([0], dtype=torch.int64)}]),
+        anchor_points=torch.tensor([[4.0, 6.0], [20.0, 12.0], [20.0, 20.0]]),
+    )
+
+    assert torch.equal(result.foreground, torch.tensor([expected_foreground]))
+    # The regression targets are the original target boxes, not the expanded search boxes.
+    matched_boxes = result.target_boxes[result.foreground]
+    assert torch.equal(matched_boxes, target_boxes.expand_as(matched_boxes))
 
 
 @pytest.mark.parametrize("input_is_normalized", [False, True])

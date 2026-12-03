@@ -382,7 +382,7 @@ class DistributionalDistanceDetectionHead(nn.Module):
         strides: Pixel-space stride of each feature level, ordered like ``input_channels``. These are fixed by the
             network downsampling ratios and are used to initialize the output biases.
         matching_func: Task-aligned matcher that assigns targets to anchor points. Defaults to a :class:`TALMatching`
-            with default hyperparameters.
+            whose minimum candidate-box side is the second feature-level stride.
         loss_func: Criterion that computes the overlap, classification, and DFL losses. Defaults to a
             :class:`DistributionalDistanceLoss` with ``num_dfl_bins`` bins.
 
@@ -402,6 +402,8 @@ class DistributionalDistanceDetectionHead(nn.Module):
             raise ValueError(
                 f"Distributional-distance detection requires exactly three feature levels, got {len(input_channels)}."
             )
+        if len(strides) != len(input_channels):
+            raise ValueError(f"Expected {len(input_channels)} stride values, got {len(strides)}.")
         if num_classes < 1:
             raise ValueError("The detection head must predict at least one class.")
         if num_dfl_bins < 2:
@@ -409,7 +411,7 @@ class DistributionalDistanceDetectionHead(nn.Module):
 
         self.num_classes = num_classes
         self.num_dfl_bins = num_dfl_bins
-        self.matching_func = matching_func or TALMatching()
+        self.matching_func = matching_func or TALMatching(min_candidate_box_size=strides[1])
         self.loss_func = loss_func or DistributionalDistanceLoss(num_dfl_bins=num_dfl_bins)
         first_level_channels = input_channels[0]
         box_hidden_channels = max(16, first_level_channels // 4, 4 * num_dfl_bins)
@@ -747,6 +749,7 @@ def create_prior_shape_detection_head(
             topk=matching.tal_topk,
             alpha=matching.tal_alpha,
             beta=matching.tal_beta,
+            min_candidate_box_size=matching.tal_min_candidate_box_size,
             ignore_bg_threshold=resolved.ignore_bg_threshold,
         )
     elif matching.algorithm == "simota":
