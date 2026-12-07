@@ -65,5 +65,6 @@ repos:
     rev: v3.7.4
     hooks:
       - id: prettier
+        language_version: 24.11.1
         files: \.(json|yml|yaml|toml)
         args: ["--print-width=120"]

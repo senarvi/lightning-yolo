@@ -11,11 +11,12 @@ field resolved to the native default.
 
 """
 
-from collections.abc import Callable
 from dataclasses import dataclass, replace
 
+from .types import OverlapFunc
+
 _DEFAULT_IGNORE_BG_THRESHOLD = 0.7
-_DEFAULT_OVERLAP_FUNC = "ciou"
+_DEFAULT_OVERLAP_FUNC: OverlapFunc = "ciou"
 _DEFAULT_OVERLAP_MULTIPLIER = 7.5
 _DEFAULT_CONFIDENCE_MULTIPLIER = 1.0
 _DEFAULT_CLASS_MULTIPLIER = 0.5
@@ -36,16 +37,18 @@ class MatchingConfig:
         threshold: Threshold for the "size" and "iou" matching algorithms.
         spatial_range: The "simota" algorithm restricts to anchors within an `N × N` grid cell area centered at the
             target, where `N` is this value.
-        size_range: The "simota" algorithm restricts to anchors whose dimensions are between `1/N` and `N` times the
-            target dimensions, where `N` is this value.
+        size_range: The "simota" algorithm restricts to anchors whose prior-shape dimensions are between `1/N` and `N`
+            times the target dimensions, where `N` is this value.
+        dynamic_k_topk: The "simota" algorithm estimates the number of anchors matched to a target by summing this many
+            highest IoUs between the target and the predictions. YOLOX uses 10. YOLOv7 uses 10 without and 20 with an
+            auxiliary head.
         tal_topk: The "tal" algorithm selects up to this many top candidates per target.
         tal_alpha: Exponent for the class confidence in the TAL alignment metric.
-        tal_beta: Exponent for the IoU in the TAL alignment metric.
+        tal_beta: Exponent for the overlap in the TAL alignment metric.
         tal_min_candidate_box_size: Minimum width and height in pixels of the search box used to select TAL candidates.
-        ignore_bg_threshold: If a predictor is not responsible for predicting any target, but the corresponding anchor
-            has IoU with some target greater than this threshold, the predictor is not taken into account when
-            calculating the confidence loss. When ``None``, native architectures use 0.7 and Darknet configurations
-            read ``ignore_thresh`` from the configuration file.
+        ignore_bg_threshold: An unmatched prediction whose box overlaps a target above this threshold is ignored when
+            calculating the confidence loss. Shape matching and SimOTA use IoU; TAL uses its configured overlap
+            measure. When ``None``, native architectures use 0.7 and Darknet configurations read ``ignore_thresh``.
 
     """
 
@@ -53,6 +56,7 @@ class MatchingConfig:
     threshold: float | None = None
     spatial_range: float = 5.0
     size_range: float = 4.0
+    dynamic_k_topk: int = 10
     tal_topk: int = 10
     tal_alpha: float = 0.5
     tal_beta: float = 6.0
@@ -74,7 +78,7 @@ class LossConfig:
     """Parameters that control how the detection losses are computed.
 
     Args:
-        overlap_func: A function for calculating the pairwise overlaps between two sets of boxes. Valid values are
+        overlap_func: The overlap measure that is used for calculating the overlap loss. Valid values are
             "iou", "giou", "diou", and "ciou". When ``None``, native architectures use "ciou" and Darknet
             configurations read ``iou_loss`` from the configuration file.
         predict_overlap: Balance between binary confidence targets and predicting the overlap. 0.0 means the target
@@ -93,7 +97,7 @@ class LossConfig:
 
     """
 
-    overlap_func: str | Callable | None = None
+    overlap_func: OverlapFunc | None = None
     predict_overlap: float | None = None
     label_smoothing: float | None = None
     overlap_multiplier: float | None = None

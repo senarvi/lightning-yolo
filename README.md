@@ -68,14 +68,14 @@ boxes and the predictions that correspond to their matched anchors. Different ma
   generally not the same as the number of ground-truth boxes.
 - *size*: Calculates the ratio between the width and height of the target box to the prior width and height. If both
   the width and the height are close enough to the prior shape, matches the target to the anchor.
-- *simota*: The SimOTA matching algorithm from YOLOX. Targets can be matched not only to anchors from the closest
-  grid cell, but to any anchors that are inside the target bounding box and whose prior shape is close enough to the
-  target shape. The matching algorithm is based on Optimal Transport and uses the training loss between the target and
-  the predictions as the cost. That is, the prior shapes are not used for matching, but the predictions corresponding
-  to the anchors.
+- *simota*: SimOTA matching. Candidate restriction follows YOLOv7: only anchors near any target's center enter the
+  candidate set, subject to the prior-shape size filter. Unlike YOLOX, this implementation does not add a per-target
+  geometry penalty for candidate anchors outside that target's center region. The assignment cost is the binary cross
+  entropy between the target classes and the geometric mean of confidence and class probabilities, summed over
+  classes, plus `-3 × log(IoU)` for the predicted box.
 - *tal*: Task-aligned matching. For each target, anchors whose anchor point is inside the target box are ranked using an
-  alignment score based on class confidence and box overlap, and the top-k anchors are selected. Like SimOTA, this rule
-  uses predictions for matching instead of prior shapes.
+  alignment score based on class confidence and box overlap, and the top-k anchors are selected. This rule uses
+  predictions for matching and doesn't use prior shapes.
 
 Distributional-distance heads use decoupled box and classification branches. Each feature-map location predicts one
 anchor with `4 * num_dfl_bins` distance logits and `num_classes` class logits. The default `num_dfl_bins` is 16, so
@@ -91,6 +91,34 @@ Distributional-distance architectures reject options specific to the prior-shape
 matching configuration, non-default `xy_scale`, confidence loss settings, and overlap-prediction settings. Their
 foreground overlap loss respects `overlap_func`, label smoothing applies to foreground classification targets, and TAL
 matching uses complete overlap for assignment consistency.
+
+### Loss normalization
+
+YOLO implementations use different conventions:
+
+- **YOLOv5 and YOLOv7** normalize box and class losses separately at each feature level by the number of matched
+  predictions at that level. They normalize objectness loss by all predictions at that level, multiply it by a
+  level-specific balance, and then add the level losses. Their training code also multiplies the total loss by the batch
+  size before backpropagation. See the [YOLOv5 loss](https://github.com/ultralytics/yolov5/blob/master/utils/loss.py)
+  and [YOLOv7 loss](https://github.com/WongKinYiu/yolov7/blob/main/utils/loss.py).
+- **YOLOX** concatenates predictions from all feature levels and normalizes its summed losses by the total number of
+  foreground matches across the batch. See the
+  [YOLOX head](https://github.com/Megvii-BaseDetection/YOLOX/blob/main/yolox/models/yolo_head.py).
+- **Ultralytics YOLOv8** normalizes across levels by the sum of target scores: classification loss is summed over
+  predictions and classes, while box and distribution losses are weighted by target scores. Its training path also
+  scales the loss by batch size. See the
+  [Ultralytics loss](https://github.com/ultralytics/ultralytics/blob/main/ultralytics/utils/loss.py).
+
+This project uses one normalization for all architectures, like YOLOX and YOLOv8: the loss sums over all feature
+levels are divided by the total assignment-weight sum of the matched predictions (the number of matches, or the
+target-score sum with soft assignments as in TAL). Prior-shape heads weight overlap loss by `2 - box area`, as in
+Darknet YOLOv3 and YOLOv4. See the
+[Darknet YOLO layer](https://github.com/pjreddie/darknet/blob/master/src/yolo_layer.c).
+
+Loss gains depend on the normalization, so they are not directly interchangeable between implementations. This project
+does not multiply the loss by batch size. To match an otherwise identical SGD setup that multiplies its loss by `B`,
+multiply its learning rates by `B` and divide its weight decay by `B`. This assumes the same loss normalization and
+learning-rate schedule; a different normalization also requires adjusting the component gains.
 
 ## Input Data
 
@@ -164,7 +192,7 @@ uv run lightning-yolo fit -h
 
 ### Example configurations
 
-Ready-to-run YOLOv8 examples are available in the [cfg directory](cfg). For example:
+Ready-to-run examples are available in the [cfg directory](cfg). For example:
 
 ```bash
 uv run lightning-yolo fit --config cfg/yolov8n.yaml

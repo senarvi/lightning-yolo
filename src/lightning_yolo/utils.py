@@ -1,35 +1,109 @@
-from collections.abc import Sequence
-from typing import Any, cast
+from collections.abc import Callable, Sequence
+from functools import lru_cache, update_wrapper
 
 import torch
 from torch import Tensor
-from torchvision.ops import box_iou
+from torchvision.ops import box_iou, complete_box_iou, distance_box_iou, generalized_box_iou
+
+from .types import OverlapFunc
+
+_OVERLAP_FUNCTIONS: dict[OverlapFunc, Callable[[Tensor, Tensor], Tensor]] = {
+    "iou": box_iou,
+    "giou": generalized_box_iou,
+    "diou": distance_box_iou,
+    "ciou": complete_box_iou,
+}
 
 
-def grid_offsets(grid_size: Tensor) -> Tensor:
-    """Given a grid size, returns a tensor containing offsets to the grid cells.
+type GeometryFactory = Callable[[int, int, torch.device], Tensor]
+
+
+class _GeometryCache:
+    """Caches a tensor that depends only on a grid or image size and a device.
+
+    Grid geometry is needed by every detection layer on every forward pass, but it depends only on the feature map size
+    and device. The tensors are built once per combination instead of creating and transferring them on every call. The
+    cache is bounded, so that it doesn't grow without limit when training with many input resolutions.
+
+    The tensors are created outside inference mode, so that a tensor cached during validation can be used in training.
+    While tracing or exporting, the factory is called directly, so that fake tensors never enter the cache.
 
     Args:
-        The width and height of the grid in a tensor.
+        factory: A function that creates the tensor from the width, height, and device.
+
+    """
+
+    def __init__(self, factory: GeometryFactory) -> None:
+        update_wrapper(self, factory)
+        self._factory = factory
+        self._cached_factory = lru_cache(maxsize=32)(self._create)
+
+    def __call__(self, width: int, height: int, device: torch.device) -> Tensor:
+        """Returns the tensor for the given size and device.
+
+        Args:
+            width: Grid or image width.
+            height: Grid or image height.
+            device: Device on which to create the tensor.
+
+        Returns:
+            The tensor created by the factory.
+
+        """
+        if torch.compiler.is_compiling():
+            return self._factory(width, height, device)
+        return self._cached_factory(width, height, device)
+
+    def _create(self, width: int, height: int, device: torch.device) -> Tensor:
+        """Creates a tensor outside inference mode.
+
+        Args:
+            width: Grid or image width.
+            height: Grid or image height.
+            device: Device on which to create the tensor.
+
+        Returns:
+            The tensor created by the factory.
+
+        """
+        with torch.inference_mode(False):
+            return self._factory(width, height, device)
+
+
+@_GeometryCache
+def grid_offsets(width: int, height: int, device: torch.device) -> Tensor:
+    """Returns the offsets of the grid cells.
+
+    Args:
+        width: Grid width.
+        height: Grid height.
+        device: Device on which to create the grid.
 
     Returns:
         A ``[height, width, 2]`` tensor containing the grid cell `(x, y)` offsets.
 
     """
-    x_range = torch.arange(cast(Any, grid_size[0]), device=grid_size.device)
-    y_range = torch.arange(cast(Any, grid_size[1]), device=grid_size.device)
+    x_range = torch.arange(width, device=device)
+    y_range = torch.arange(height, device=device)
     grid_y, grid_x = torch.meshgrid([y_range, x_range], indexing="ij")
     return torch.stack((grid_x, grid_y), -1)
 
 
-def grid_centers(grid_size: Tensor) -> Tensor:
-    """Given a grid size, returns a tensor containing coordinates to the centers of the grid cells.
+# Cached separately, so that the addition doesn't allocate a new tensor on every forward pass.
+@_GeometryCache
+def grid_centers(width: int, height: int, device: torch.device) -> Tensor:
+    """Returns the center coordinates of the grid cells.
+
+    Args:
+        width: Grid width.
+        height: Grid height.
+        device: Device on which to create the grid.
 
     Returns:
         A ``[height, width, 2]`` tensor containing coordinates to the centers of the grid cells.
 
     """
-    return grid_offsets(grid_size) + 0.5
+    return grid_offsets(width, height, device) + 0.5
 
 
 def global_xy(xy: Tensor, image_size: Tensor) -> Tensor:
@@ -51,10 +125,41 @@ def global_xy(xy: Tensor, image_size: Tensor) -> Tensor:
     """
     height = xy.shape[1]
     width = xy.shape[2]
-    grid_size = torch.tensor([width, height], device=xy.device)
-    offset = grid_offsets(grid_size).unsqueeze(2)  # [height, width, 1, 2]
-    scale = torch.div(image_size, grid_size)
+    offset = grid_offsets(width, height, xy.device).unsqueeze(2)  # [height, width, 1, 2]
+    scale = torch.stack((image_size[0] / width, image_size[1] / height))
     return (xy + offset) * scale
+
+
+def box_overlap(boxes1: Tensor, boxes2: Tensor, overlap_func: OverlapFunc = "iou") -> Tensor:
+    """Calculates the overlap between boxes using a measure from the IoU family.
+
+    The boxes are compared elementwise after broadcasting, so the inputs can contain aligned pairs of boxes, or pairwise
+    overlaps can be calculated by inserting singleton dimensions, e.g. ``box_overlap(boxes1[:, None], boxes2[None])``.
+    Torchvision computes each pair as singleton box sets with broadcasted batch dimensions. Calculations are done in
+    float32 for lower-precision inputs. Boxes must have positive width and height; padded targets must use valid dummy
+    geometry and be excluded by a separate mask.
+
+    Args:
+        boxes1: Box `(x1, y1, x2, y2)` coordinates in a tensor shaped ``[..., 4]``.
+        boxes2: Box `(x1, y1, x2, y2)` coordinates in a tensor shaped ``[..., 4]``, broadcastable with ``boxes1``.
+        overlap_func: The overlap measure: "iou" (intersection over union), "giou" (generalized IoU), "diou"
+            (distance IoU), or "ciou" (complete IoU).
+
+    Returns:
+        A tensor of overlaps, shaped like the broadcasted inputs without the last dimension.
+
+    """
+    try:
+        overlap = _OVERLAP_FUNCTIONS[overlap_func]
+    except KeyError as error:
+        raise ValueError(f"Unknown overlap function '{overlap_func}'.") from error
+
+    if boxes1.dtype in (torch.float16, torch.bfloat16):
+        boxes1 = boxes1.float()
+    if boxes2.dtype in (torch.float16, torch.bfloat16):
+        boxes2 = boxes2.float()
+
+    return overlap(boxes1.unsqueeze(-2), boxes2.unsqueeze(-2)).squeeze(-1).squeeze(-1)
 
 
 def anchor_points_and_strides(feature_maps: Sequence[Tensor], image_size: Tensor) -> tuple[Tensor, Tensor]:
@@ -65,7 +170,8 @@ def anchor_points_and_strides(feature_maps: Sequence[Tensor], image_size: Tensor
         image_size: Input image width and height.
 
     Returns:
-        Anchor points in grid coordinates shaped ``[N, 2]`` and matching stride values shaped ``[N, 1]``.
+        Anchor points (grid cell centers) in image coordinates shaped ``[N, 2]`` and grid cell widths and heights in
+        image coordinates shaped ``[N, 2]``.
 
     """
     if len(feature_maps) == 0:
@@ -83,19 +189,9 @@ def anchor_points_and_strides(feature_maps: Sequence[Tensor], image_size: Tensor
         )
         feature_image_size = image_size.to(device=feature_map.device, dtype=geometry_dtype)
         stride_xy = feature_image_size / torch.tensor([width, height], device=feature_map.device, dtype=geometry_dtype)
-        if not torch.compiler.is_compiling() and not torch.isclose(stride_xy[0], stride_xy[1]):
-            raise ValueError(
-                f"Feature map stride must match in x and y, got {stride_xy[0].item()} and {stride_xy[1].item()}."
-            )
-
-        y_coords, x_coords = torch.meshgrid(
-            torch.arange(height, device=feature_map.device, dtype=geometry_dtype) + 0.5,
-            torch.arange(width, device=feature_map.device, dtype=geometry_dtype) + 0.5,
-            indexing="ij",
-        )
-        level_points = torch.stack((x_coords, y_coords), dim=-1).reshape(-1, 2)
-        anchor_points.append(level_points)
-        strides.append(stride_xy[:1].expand(level_points.shape[0], 1))
+        level_points = grid_centers(width, height, feature_map.device).view(-1, 2).to(geometry_dtype)
+        anchor_points.append(level_points * stride_xy)
+        strides.append(stride_xy.expand(level_points.shape[0], 2))
 
     return torch.cat(anchor_points), torch.cat(strides)
 
@@ -175,46 +271,122 @@ def iou_below(pred_boxes: Tensor, target_boxes: Tensor, threshold: float) -> Ten
         return torch.ones(shape, dtype=torch.bool, device=pred_boxes.device)
 
     pred_boxes = pred_boxes.view(-1, 4)
-    ious = box_iou(pred_boxes, target_boxes)
+    ious = box_overlap(pred_boxes[:, None], target_boxes[None])
     best_iou = ious.max(-1).values
     below_threshold = best_iou <= threshold
     return below_threshold.view(shape)
 
 
 def is_inside_box(points: Tensor, boxes: Tensor) -> Tensor:
-    """Get pairwise truth values of whether the point is inside the box.
+    """Checks whether points are strictly inside boxes.
+
+    The points and boxes are compared elementwise after broadcasting. Pairwise truth values can be calculated by
+    inserting singleton dimensions, e.g. ``is_inside_box(points[:, None], boxes[None])``.
 
     Args:
-        points: Point (x, y) coordinates, a tensor shaped ``[points, 2]``.
-        boxes: Box (x1, y1, x2, y2) coordinates, a tensor shaped ``[boxes, 4]``.
+        points: Point `(x, y)` coordinates in a tensor shaped ``[..., 2]``.
+        boxes: Box `(x1, y1, x2, y2)` coordinates in a tensor shaped ``[..., 4]``, broadcastable with ``points``.
 
     Returns:
-        A tensor shaped ``[points, boxes]`` containing pairwise truth values of whether the points are inside the boxes.
+        A boolean tensor, shaped like the broadcasted inputs without the last dimension, that is ``True`` where the
+        point is inside the box.
 
     """
-    lt = points[:, None, :] - boxes[None, :, :2]  # [boxes, points, 2]
-    rb = boxes[None, :, 2:] - points[:, None, :]  # [boxes, points, 2]
-    deltas = torch.cat((lt, rb), -1)  # [points, boxes, 4]
-    return deltas.min(-1).values > 0.0  # [points, boxes]
+    lt = points - boxes[..., :2]
+    rb = boxes[..., 2:] - points
+    return torch.cat((lt, rb), -1).amin(-1) > 0.0
 
 
 def box_size_ratio(wh1: Tensor, wh2: Tensor) -> Tensor:
-    """Compares the dimensions of the boxes pairwise.
+    """Compares the dimensions of boxes.
 
     For each pair of boxes, calculates the largest ratio that can be obtained by dividing the widths with each other or
-    dividing the heights with each other.
+    dividing the heights with each other. The boxes are compared elementwise after broadcasting. Pairwise ratios can be
+    calculated by inserting singleton dimensions, e.g. ``box_size_ratio(wh1[:, None], wh2[None])``.
 
     Args:
-        wh1: An ``[N, 2]`` matrix of box shapes (width and height).
-        wh2: An ``[M, 2]`` matrix of box shapes (width and height).
+        wh1: Box widths and heights in a tensor shaped ``[..., 2]``.
+        wh2: Box widths and heights in a tensor shaped ``[..., 2]``, broadcastable with ``wh1``.
 
     Returns:
-        An ``[N, M]`` matrix of ratios of width or height dimensions, whichever is larger.
+        The ratios of width or height dimensions, whichever is larger, shaped like the broadcasted inputs without the
+        last dimension.
 
     """
-    wh_ratio = wh1[:, None, :] / wh2[None, :, :]  # [N, M, 2]
+    wh_ratio = wh1 / wh2
     wh_ratio = torch.max(wh_ratio, 1.0 / wh_ratio)
-    return wh_ratio.max(2).values  # [N, M]
+    return wh_ratio.amax(-1)
+
+
+def validate_class_labels(target_labels: Tensor, class_scores: Tensor) -> Tensor:
+    """Checks that class labels are compatible with the predicted class scores.
+
+    Class indices must have an integer dtype. They are converted to int64 and clamped to the last predicted class, so
+    that they can be used with ``gather()`` and ``scatter()`` without checking the range, which would synchronize with
+    the host. Class targets, such as multi-label masks, must have one value per predicted class.
+
+    Args:
+        target_labels: Class indices shaped ``[..., M]`` or class targets shaped ``[..., M, classes]``.
+        class_scores: Predicted class scores shaped ``[..., N, classes]``.
+
+    Returns:
+        Class indices clamped to the last predicted class and converted to int64, or the unchanged class targets.
+
+    """
+    num_classes = class_scores.shape[-1]
+    if target_labels.ndim == class_scores.ndim - 1:
+        if torch.is_floating_point(target_labels):
+            raise ValueError("Class-index targets must use an integer dtype.")
+        # Some implementations of scatter_() and gather() require int64 indices.
+        return target_labels.to(torch.int64).clamp(max=num_classes - 1)
+    if target_labels.ndim != class_scores.ndim:
+        raise ValueError("Class targets must have one fewer dimension than class scores, or the same number.")
+    if target_labels.shape[-1] != num_classes:
+        raise ValueError(
+            f"The number of classes in the data ({target_labels.shape[-1]}) doesn't match the number of classes "
+            f"predicted by the model ({num_classes})."
+        )
+    return target_labels
+
+
+def class_scores_of_targets(class_scores: Tensor, target_labels: Tensor) -> Tensor:
+    """Selects the predicted class scores for the classes of the targets.
+
+    For class-index labels, returns the score predicted for the target class. For class-target vectors, returns the
+    weighted sum of predicted scores, using the target values as weights.
+
+    Args:
+        class_scores: Predicted class scores (logits or probabilities) shaped ``[..., N, classes]``.
+        target_labels: Target class indices shaped ``[..., M]``, or class-target vectors shaped
+            ``[..., M, classes]``. Leading dimensions must match ``class_scores``.
+
+    Returns:
+        A ``[..., N, M]`` tensor of scores for every prediction and target.
+
+    """
+    target_labels = validate_class_labels(target_labels, class_scores)
+    if target_labels.ndim == class_scores.ndim - 1:
+        target_labels = target_labels.unsqueeze(-2).expand(*class_scores.shape[:-1], -1)
+        return class_scores.gather(-1, target_labels)
+
+    return class_scores @ target_labels.to(class_scores.dtype).transpose(-1, -2)
+
+
+# The cache is keyed by the function arguments, so we don't want the image tensor itself as an argument.
+@_GeometryCache
+def _image_size_tensor(width: int, height: int, device: torch.device) -> Tensor:
+    """Creates an image-size tensor.
+
+    Args:
+        width: Image width.
+        height: Image height.
+        device: Device on which to create the tensor.
+
+    Returns:
+        A two-element ``[width, height]`` tensor.
+
+    """
+    return torch.tensor([width, height], device=device)
 
 
 def get_image_size(images: Tensor) -> Tensor:
@@ -227,6 +399,4 @@ def get_image_size(images: Tensor) -> Tensor:
         A tensor that contains the image width and height.
 
     """
-    height = images.shape[2]
-    width = images.shape[3]
-    return torch.tensor([width, height], device=images.device)
+    return _image_size_tensor(images.shape[3], images.shape[2], images.device)

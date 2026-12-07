@@ -1,7 +1,7 @@
 import io
 import re
 from collections.abc import Callable, Iterable
-from typing import Any
+from typing import Any, cast, get_args
 from warnings import warn
 
 import numpy as np
@@ -14,11 +14,50 @@ from .config import LossConfig, MatchingConfig
 from .heads import PriorShapeDetectionLayer, create_prior_shape_detection_layer
 from .initialization import detection_classprob_bias, detection_confidence_bias, initialize_yolo_logits
 from .layers import Conv, MaxPool, RouteLayer, ShortcutLayer
-from .types import NETWORK_OUTPUT, PRIOR_SHAPES, DetectionLossContribution, PackedTargetDict
+from .types import (
+    DetectionLossContribution,
+    NetworkOutput,
+    OverlapFunc,
+    PackedTargetDict,
+    PriorShapes,
+    ShapeTransform,
+)
 from .utils import get_image_size
 
 DARKNET_CONFIG = dict[str, Any]
 CREATE_LAYER_OUTPUT = tuple[nn.Module, int]  # layer, num_outputs
+
+
+def _defer_detection_sigmoids(layer_configs: list[DARKNET_CONFIG]) -> frozenset[int]:
+    """Moves Darknet ``new_coords`` output sigmoids into the detection layers.
+
+    The convolution configurations are modified in place so detection layers receive logits for stable
+    ``binary_cross_entropy_with_logits`` training. Sigmoid has no parameters, so pretrained weights remain valid.
+
+    Args:
+        layer_configs: Darknet layer configurations, excluding the network section.
+
+    Returns:
+        Indices of convolutions whose cached outputs still require sigmoid.
+
+    """
+    deferred_sigmoid_layers: set[int] = set()
+    for index, layer_config in enumerate(layer_configs):
+        if layer_config["type"] != "yolo" or layer_config.get("new_coords", 0) <= 0:
+            continue
+        previous_config = layer_configs[index - 1] if index > 0 else None
+        if (
+            previous_config is None
+            or previous_config["type"] != "convolutional"
+            or previous_config["activation"] != "logistic"
+        ):
+            raise MisconfigurationException(
+                "A Darknet `new_coords` detection layer must follow a convolution with `activation=logistic`."
+            )
+        layer_configs[index - 1] = {**previous_config, "activation": "linear"}
+        deferred_sigmoid_layers.add(index - 1)
+
+    return frozenset(deferred_sigmoid_layers)
 
 
 class DarknetNetwork(nn.Module):
@@ -59,6 +98,8 @@ class DarknetNetwork(nn.Module):
         global_config = sections[0]
         layer_configs = sections[1:]
 
+        self._deferred_sigmoid_layers = _defer_detection_sigmoids(layer_configs)
+
         if in_channels is None:
             in_channels = global_config.get("channels", 3)
             assert isinstance(in_channels, int)
@@ -80,28 +121,31 @@ class DarknetNetwork(nn.Module):
             with open(weights_path, "rb") as weight_file:
                 self.load_weights(weight_file)
 
-    def forward(self, x: Tensor, targets: PackedTargetDict | None = None) -> NETWORK_OUTPUT:
+    def forward(self, x: Tensor, targets: PackedTargetDict | None = None) -> NetworkOutput:
         outputs: list[Tensor] = []  # Outputs from all layers
         detections: list[Tensor] = []  # Outputs from detection layers
         losses: list[DetectionLossContribution] = []  # Loss contributions from detection layers
 
         image_size = get_image_size(x)
 
-        for layer in self.layers:
+        for layer_index, layer in enumerate(self.layers):
             if isinstance(layer, (RouteLayer, ShortcutLayer)):
                 x = layer(outputs)
             elif isinstance(layer, PriorShapeDetectionLayer):
-                x, preds = layer(x, image_size)
+                level = layer(x, image_size)
+                x = level.as_output()
                 detections.append(x)
                 if targets is not None:
                     # Darknet configurations always use per-level matchers (TAL is rejected during construction).
                     assert layer.matching_func is not None
-                    matching_result = layer.matching_func(preds, targets, image_size, layer.input_is_normalized)
-                    losses.append(layer.loss_func(matching_result, preds, layer.input_is_normalized, image_size))
+                    matching_result = layer.matching_func(level.as_grid(), targets, image_size)
+                    losses.append(layer.loss_func(level.preds.preds, matching_result, image_size))
             else:
                 x = layer(x)
 
-            outputs.append(x)
+            # Route and shortcut layers still observe the configured Darknet activation; only the immediately
+            # following new_coords YOLO layer consumes the raw logits.
+            outputs.append(torch.sigmoid(x) if layer_index in self._deferred_sigmoid_layers else x)
 
         return detections, losses
 
@@ -412,10 +456,11 @@ def _create_yolo(
     config: DARKNET_CONFIG,
     num_inputs: list[int],  # noqa: ARG001
     num_classes: int | None = None,
-    prior_shapes: PRIOR_SHAPES | None = None,
+    prior_shapes: PriorShapes | None = None,
     matching: MatchingConfig | None = None,
     loss: LossConfig | None = None,
     xy_scale: float | None = None,
+    shape_transform: ShapeTransform = "exp",
     **_: Any,
 ) -> CREATE_LAYER_OUTPUT:
     """Creates a YOLO detection layer.
@@ -435,6 +480,8 @@ def _create_yolo(
             the corresponding values from the Darknet ``.cfg`` file where applicable.
         xy_scale: Eliminate "grid sensitivity" by scaling the box coordinates by this factor. Using a value > 1.0 helps
             to produce coordinate values close to one.
+        shape_transform: Transform applied to predicted width and height: "exp" or "square_sigmoid". Darknet
+            ``new_coords`` layers select "square_sigmoid" automatically.
 
     Returns:
         module (:class:`~torch.nn.Module`), num_outputs (int): The created PyTorch module and the number of channels in
@@ -467,8 +514,10 @@ def _create_yolo(
 
     overlap_func = loss.overlap_func
     if overlap_func is None:
-        overlap_func = config.get("iou_loss", "iou")
-        assert isinstance(overlap_func, str | Callable)
+        iou_loss = config.get("iou_loss", "iou")
+        if iou_loss not in get_args(OverlapFunc.__value__):
+            raise ValueError(f"Darknet `iou_loss={iou_loss}´ is not supported.")
+        overlap_func = cast(OverlapFunc, iou_loss)
 
     overlap_multiplier = loss.overlap_multiplier
     if overlap_multiplier is None:
@@ -488,6 +537,11 @@ def _create_yolo(
     if xy_scale is None:
         xy_scale = config.get("scale_x_y", 1.0)
         assert isinstance(xy_scale, float)
+
+    if config.get("new_coords", 0) > 0:
+        # Darknet's `new_coords` box formula is square-sigmoid on raw logits; the output convolution's sigmoid was
+        # deferred into the detection layer when the network was built.
+        shape_transform = "square_sigmoid"
 
     layer = create_prior_shape_detection_layer(
         num_classes=num_classes,
@@ -509,7 +563,7 @@ def _create_yolo(
             class_multiplier=class_multiplier,
         ),
         xy_scale=xy_scale,
-        input_is_normalized=config.get("new_coords", 0) > 0,
+        shape_transform=shape_transform,
     )
     return layer, 0
 

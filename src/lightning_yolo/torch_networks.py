@@ -19,7 +19,7 @@ from .initialization import (
     initialize_zero_bias,
 )
 from .layers import Conv, MaxPool, ReOrg
-from .types import NETWORK_OUTPUT, PRIOR_SHAPES, PackedTargetDict
+from .types import NetworkOutput, PackedTargetDict, PriorShapes, ShapeTransform
 from .utils import get_image_size
 
 
@@ -149,6 +149,8 @@ class ELANStage(nn.Module):
 
     `Chien-Yao Wang et al. <https://arxiv.org/abs/2211.04800>`_
 
+    The concatenated intermediate features follow YOLOv7's route order, from the final block back to the initial split.
+
     Args:
         in_channels: Number of input channels that the ELAN stage expects.
         out_channels: Number of output channels that the ELAN stage produces.
@@ -216,7 +218,7 @@ class ELANStage(nn.Module):
         for block in self.blocks:
             x = block(x)
             outputs.append(x)
-        return self.mix(torch.cat(outputs, dim=1))
+        return self.mix(torch.cat(outputs[::-1], dim=1))
 
 
 class C2fStage(nn.Module):
@@ -556,7 +558,16 @@ class YOLOV7Backbone(nn.Module):
             return Conv(in_channels, out_channels, kernel_size=3, stride=1, activation=activation, norm=normalization)
 
         def downsample(in_channels: int, out_channels: int) -> nn.Module:
-            return Conv(in_channels, out_channels, kernel_size=3, stride=2, activation=activation, norm=normalization)
+            # YOLOv7 uses symmetric padding, unlike Conv's default for stride 2.
+            return Conv(
+                in_channels,
+                out_channels,
+                kernel_size=3,
+                stride=2,
+                padding=1,
+                activation=activation,
+                norm=normalization,
+            )
 
         def stage(in_channels: int, out_channels: int) -> nn.Module:
             elan = ELANStage(
@@ -662,31 +673,11 @@ class YOLOV4TinyNetwork(nn.Module):
             resolution. There should be `3N` tuples, where `N` is the number of anchors per spatial location. They are
             assigned to the layers from the lowest (high-resolution) to the highest (low-resolution) layer, meaning that
             you typically want to sort the shapes from the smallest to the largest.
-        matching_algorithm: Which algorithm to use for matching targets to anchors. "simota" (the SimOTA matching rule
-            from YOLOX), "tal" (task-aligned top-k matching as used in Ultralytics YOLOv8), "size" (match those prior
-            shapes, whose width and height relative to the target is below given ratio), "iou" (match all prior shapes
-            that give a high enough IoU), or "maxiou" (match the prior shape that gives the highest IoU, default).
-        matching_threshold: Threshold for "size" and "iou" matching algorithms.
-        spatial_range: The "simota" matching algorithm will restrict to anchors that are within an `N × N` grid cell
-            area centered at the target, where `N` is the value of this parameter.
-        size_range: The "simota" matching algorithm will restrict to anchors whose dimensions are no more than `N` and
-            no less than `1/N` times the target dimensions, where `N` is the value of this parameter.
-        ignore_bg_threshold: If a predictor is not responsible for predicting any target, but the prior shape has IoU
-            with some target greater than this threshold, the predictor will not be taken into account when calculating
-            the confidence loss.
-        overlap_func: A function for calculating the pairwise overlaps between two sets of boxes. Either a string or a
-            function that returns a matrix of pairwise overlaps. Valid string values are "iou", "giou", "diou", and
-            "ciou" (default).
-        predict_overlap: Balance between binary confidence targets and predicting the overlap. 0.0 means that the target
-            confidence is 1 if there's an object, and 1.0 means that the target confidence is the output of
-            ``overlap_func``.
-        label_smoothing: The epsilon parameter (weight) for class label smoothing. 0.0 means no smoothing (binary
-            targets), and 1.0 means that the target probabilities are always 0.5.
-        overlap_loss_multiplier: Overlap loss will be scaled by this value.
-        confidence_loss_multiplier: Confidence loss will be scaled by this value.
-        class_loss_multiplier: Classification loss will be scaled by this value.
+        matching: Configuration that controls how targets are assigned to anchors.
+        loss: Configuration that controls how the detection losses are computed.
         xy_scale: Eliminate "grid sensitivity" by scaling the box coordinates by this factor. Using a value > 1.0 helps
             to produce coordinate values close to one.
+        shape_transform: Transform applied to predicted width and height: "exp" or "square_sigmoid".
 
     """
 
@@ -698,10 +689,11 @@ class YOLOV4TinyNetwork(nn.Module):
         width: int = 32,
         activation: str | None = "leaky",
         normalization: str | None = "batchnorm",
-        prior_shapes: PRIOR_SHAPES | None = None,
+        prior_shapes: PriorShapes | None = None,
         matching: MatchingConfig | None = None,
         loss: LossConfig | None = None,
         xy_scale: float = 1.0,
+        shape_transform: ShapeTransform = "exp",
     ) -> None:
         super().__init__()
 
@@ -762,13 +754,13 @@ class YOLOV4TinyNetwork(nn.Module):
             prior_shapes,
             [[0, 1, 2], [3, 4, 5], [6, 7, 8]],
             num_classes=num_classes,
-            input_is_normalized=False,
             matching=matching,
             loss=loss,
             xy_scale=xy_scale,
+            shape_transform=shape_transform,
         )
 
-    def forward(self, x: Tensor, targets: PackedTargetDict | None = None) -> NETWORK_OUTPUT:
+    def forward(self, x: Tensor, targets: PackedTargetDict | None = None) -> NetworkOutput:
         image_size = get_image_size(x)
 
         c3, c4, c5 = self.backbone(x)[-3:]
@@ -798,31 +790,11 @@ class YOLOV4Network(nn.Module):
             resolution. There should be `3N` tuples, where `N` is the number of anchors per spatial location. They are
             assigned to the layers from the lowest (high-resolution) to the highest (low-resolution) layer, meaning that
             you typically want to sort the shapes from the smallest to the largest.
-        matching_algorithm: Which algorithm to use for matching targets to anchors. "simota" (the SimOTA matching rule
-            from YOLOX), "tal" (task-aligned top-k matching as used in Ultralytics YOLOv8), "size" (match those prior
-            shapes, whose width and height relative to the target is below given ratio), "iou" (match all prior shapes
-            that give a high enough IoU), or "maxiou" (match the prior shape that gives the highest IoU, default).
-        matching_threshold: Threshold for "size" and "iou" matching algorithms.
-        spatial_range: The "simota" matching algorithm will restrict to anchors that are within an `N × N` grid cell
-            area centered at the target, where `N` is the value of this parameter.
-        size_range: The "simota" matching algorithm will restrict to anchors whose dimensions are no more than `N` and
-            no less than `1/N` times the target dimensions, where `N` is the value of this parameter.
-        ignore_bg_threshold: If a predictor is not responsible for predicting any target, but the prior shape has IoU
-            with some target greater than this threshold, the predictor will not be taken into account when calculating
-            the confidence loss.
-        overlap_func: A function for calculating the pairwise overlaps between two sets of boxes. Either a string or a
-            function that returns a matrix of pairwise overlaps. Valid string values are "iou", "giou", "diou", and
-            "ciou" (default).
-        predict_overlap: Balance between binary confidence targets and predicting the overlap. 0.0 means that the target
-            confidence is 1 if there's an object, and 1.0 means that the target confidence is the output of
-            ``overlap_func``.
-        label_smoothing: The epsilon parameter (weight) for class label smoothing. 0.0 means no smoothing (binary
-            targets), and 1.0 means that the target probabilities are always 0.5.
-        overlap_loss_multiplier: Overlap loss will be scaled by this value.
-        confidence_loss_multiplier: Confidence loss will be scaled by this value.
-        class_loss_multiplier: Classification loss will be scaled by this value.
+        matching: Configuration that controls how targets are assigned to anchors.
+        loss: Configuration that controls how the detection losses are computed.
         xy_scale: Eliminate "grid sensitivity" by scaling the box coordinates by this factor. Using a value > 1.0 helps
             to produce coordinate values close to one.
+        shape_transform: Transform applied to predicted width and height: "exp" or "square_sigmoid".
 
     """
 
@@ -834,10 +806,11 @@ class YOLOV4Network(nn.Module):
         widths: Sequence[int] = (32, 64, 128, 256, 512, 1024),
         activation: str | None = "silu",
         normalization: str | None = "batchnorm",
-        prior_shapes: PRIOR_SHAPES | None = None,
+        prior_shapes: PriorShapes | None = None,
         matching: MatchingConfig | None = None,
         loss: LossConfig | None = None,
         xy_scale: float = 1.0,
+        shape_transform: ShapeTransform = "exp",
     ) -> None:
         super().__init__()
 
@@ -928,13 +901,13 @@ class YOLOV4Network(nn.Module):
                 range(anchors_per_cell * 2, anchors_per_cell * 3),
             ],
             num_classes=num_classes,
-            input_is_normalized=False,
             matching=matching,
             loss=loss,
             xy_scale=xy_scale,
+            shape_transform=shape_transform,
         )
 
-    def forward(self, x: Tensor, targets: PackedTargetDict | None = None) -> NETWORK_OUTPUT:
+    def forward(self, x: Tensor, targets: PackedTargetDict | None = None) -> NetworkOutput:
         image_size = get_image_size(x)
 
         c3, c4, x = self.backbone(x)[-3:]
@@ -968,31 +941,11 @@ class YOLOV4P6Network(nn.Module):
             resolution. There should be `4N` pairs, where `N` is the number of anchors per spatial location. They are
             assigned to the layers from the lowest (high-resolution) to the highest (low-resolution) layer, meaning that
             you typically want to sort the shapes from the smallest to the largest.
-        matching_algorithm: Which algorithm to use for matching targets to anchors. "simota" (the SimOTA matching rule
-            from YOLOX), "tal" (task-aligned top-k matching as used in Ultralytics YOLOv8), "size" (match those prior
-            shapes, whose width and height relative to the target is below given ratio), "iou" (match all prior shapes
-            that give a high enough IoU), or "maxiou" (match the prior shape that gives the highest IoU, default).
-        matching_threshold: Threshold for "size" and "iou" matching algorithms.
-        spatial_range: The "simota" matching algorithm will restrict to anchors that are within an `N × N` grid cell
-            area centered at the target, where `N` is the value of this parameter.
-        size_range: The "simota" matching algorithm will restrict to anchors whose dimensions are no more than `N` and
-            no less than `1/N` times the target dimensions, where `N` is the value of this parameter.
-        ignore_bg_threshold: If a predictor is not responsible for predicting any target, but the prior shape has IoU
-            with some target greater than this threshold, the predictor will not be taken into account when calculating
-            the confidence loss.
-        overlap_func: A function for calculating the pairwise overlaps between two sets of boxes. Either a string or a
-            function that returns a matrix of pairwise overlaps. Valid string values are "iou", "giou", "diou", and
-            "ciou" (default).
-        predict_overlap: Balance between binary confidence targets and predicting the overlap. 0.0 means that the target
-            confidence is 1 if there's an object, and 1.0 means that the target confidence is the output of
-            ``overlap_func``.
-        label_smoothing: The epsilon parameter (weight) for class label smoothing. 0.0 means no smoothing (binary
-            targets), and 1.0 means that the target probabilities are always 0.5.
-        overlap_loss_multiplier: Overlap loss will be scaled by this value.
-        confidence_loss_multiplier: Confidence loss will be scaled by this value.
-        class_loss_multiplier: Classification loss will be scaled by this value.
+        matching: Configuration that controls how targets are assigned to anchors.
+        loss: Configuration that controls how the detection losses are computed.
         xy_scale: Eliminate "grid sensitivity" by scaling the box coordinates by this factor. Using a value > 1.0 helps
             to produce coordinate values close to one.
+        shape_transform: Transform applied to predicted width and height: "exp" or "square_sigmoid".
 
     """
 
@@ -1004,10 +957,11 @@ class YOLOV4P6Network(nn.Module):
         widths: Sequence[int] = (32, 64, 128, 256, 512, 1024, 1024),
         activation: str | None = "silu",
         normalization: str | None = "batchnorm",
-        prior_shapes: PRIOR_SHAPES | None = None,
+        prior_shapes: PriorShapes | None = None,
         matching: MatchingConfig | None = None,
         loss: LossConfig | None = None,
         xy_scale: float = 1.0,
+        shape_transform: ShapeTransform = "exp",
     ) -> None:
         super().__init__()
 
@@ -1119,13 +1073,13 @@ class YOLOV4P6Network(nn.Module):
                 range(anchors_per_cell * 3, anchors_per_cell * 4),
             ],
             num_classes=num_classes,
-            input_is_normalized=False,
             matching=matching,
             loss=loss,
             xy_scale=xy_scale,
+            shape_transform=shape_transform,
         )
 
-    def forward(self, x: Tensor, targets: PackedTargetDict | None = None) -> NETWORK_OUTPUT:
+    def forward(self, x: Tensor, targets: PackedTargetDict | None = None) -> NetworkOutput:
         image_size = get_image_size(x)
 
         c3, c4, c5, x = self.backbone(x)[-4:]
@@ -1168,31 +1122,11 @@ class YOLOV5Network(nn.Module):
             resolution. There should be `3N` tuples, where `N` is the number of anchors per spatial location. They are
             assigned to the layers from the lowest (high-resolution) to the highest (low-resolution) layer, meaning that
             you typically want to sort the shapes from the smallest to the largest.
-        matching_algorithm: Which algorithm to use for matching targets to anchors. "simota" (the SimOTA matching rule
-            from YOLOX), "tal" (task-aligned top-k matching as used in Ultralytics YOLOv8), "size" (match those prior
-            shapes, whose width and height relative to the target is below given ratio), "iou" (match all prior shapes
-            that give a high enough IoU), or "maxiou" (match the prior shape that gives the highest IoU, default).
-        matching_threshold: Threshold for "size" and "iou" matching algorithms.
-        spatial_range: The "simota" matching algorithm will restrict to anchors that are within an `N × N` grid cell
-            area centered at the target, where `N` is the value of this parameter.
-        size_range: The "simota" matching algorithm will restrict to anchors whose dimensions are no more than `N` and
-            no less than `1/N` times the target dimensions, where `N` is the value of this parameter.
-        ignore_bg_threshold: If a predictor is not responsible for predicting any target, but the prior shape has IoU
-            with some target greater than this threshold, the predictor will not be taken into account when calculating
-            the confidence loss.
-        overlap_func: A function for calculating the pairwise overlaps between two sets of boxes. Either a string or a
-            function that returns a matrix of pairwise overlaps. Valid string values are "iou", "giou", "diou", and
-            "ciou" (default).
-        predict_overlap: Balance between binary confidence targets and predicting the overlap. 0.0 means that the target
-            confidence is 1 if there's an object, and 1.0 means that the target confidence is the output of
-            ``overlap_func``.
-        label_smoothing: The epsilon parameter (weight) for class label smoothing. 0.0 means no smoothing (binary
-            targets), and 1.0 means that the target probabilities are always 0.5.
-        overlap_loss_multiplier: Overlap loss will be scaled by this value.
-        confidence_loss_multiplier: Confidence loss will be scaled by this value.
-        class_loss_multiplier: Classification loss will be scaled by this value.
+        matching: Configuration that controls how targets are assigned to anchors.
+        loss: Configuration that controls how the detection losses are computed.
         xy_scale: Eliminate "grid sensitivity" by scaling the box coordinates by this factor. Using a value > 1.0 helps
             to produce coordinate values close to one.
+        shape_transform: Transform applied to predicted width and height: "exp" or "square_sigmoid".
 
     """
 
@@ -1205,10 +1139,11 @@ class YOLOV5Network(nn.Module):
         depth: int = 3,
         activation: str | None = "silu",
         normalization: str | None = "batchnorm",
-        prior_shapes: PRIOR_SHAPES | None = None,
+        prior_shapes: PriorShapes | None = None,
         matching: MatchingConfig | None = None,
         loss: LossConfig | None = None,
         xy_scale: float = 1.0,
+        shape_transform: ShapeTransform = "exp",
     ) -> None:
         super().__init__()
 
@@ -1286,13 +1221,13 @@ class YOLOV5Network(nn.Module):
                 range(anchors_per_cell * 2, anchors_per_cell * 3),
             ],
             num_classes=num_classes,
-            input_is_normalized=False,
             matching=matching,
             loss=loss,
             xy_scale=xy_scale,
+            shape_transform=shape_transform,
         )
 
-    def forward(self, x: Tensor, targets: PackedTargetDict | None = None) -> NETWORK_OUTPUT:
+    def forward(self, x: Tensor, targets: PackedTargetDict | None = None) -> NetworkOutput:
         image_size = get_image_size(x)
 
         c3, c4, x = self.backbone(x)[-3:]
@@ -1328,34 +1263,11 @@ class YOLOV7W6Network(nn.Module):
             resolution. There should be `4N` pairs, where `N` is the number of anchors per spatial location. They are
             assigned to the layers from the lowest (high-resolution) to the highest (low-resolution) layer, meaning that
             you typically want to sort the shapes from the smallest to the largest.
-        matching_algorithm: Which algorithm to use for matching targets to anchors. "simota" (the SimOTA matching rule
-            from YOLOX), "tal" (task-aligned top-k matching as used in Ultralytics YOLOv8), "size" (match those prior
-            shapes, whose width and height relative to the target is below given ratio), "iou" (match all prior shapes
-            that give a high enough IoU), or "maxiou" (match the prior shape that gives the highest IoU, default).
-        matching_threshold: Threshold for "size" and "iou" matching algorithms.
-        spatial_range: The "simota" matching algorithm will restrict to anchors that are within an `N × N` grid cell
-            area centered at the target. This parameter specifies `N` for the lead head.
-        aux_spatial_range: The "simota" matching algorithm will restrict to anchors that are within an `N × N` grid cell
-            area centered at the target. This parameter specifies `N` for the auxiliary head.
-        size_range: The "simota" matching algorithm will restrict to anchors whose dimensions are no more than `N` and
-            no less than `1/N` times the target dimensions, where `N` is the value of this parameter.
-        ignore_bg_threshold: If a predictor is not responsible for predicting any target, but the prior shape has IoU
-            with some target greater than this threshold, the predictor will not be taken into account when calculating
-            the confidence loss.
-        overlap_func: A function for calculating the pairwise overlaps between two sets of boxes. Either a string or a
-            function that returns a matrix of pairwise overlaps. Valid string values are "iou", "giou", "diou", and
-            "ciou" (default).
-        predict_overlap: Balance between binary confidence targets and predicting the overlap. 0.0 means that the target
-            confidence is 1 if there's an object, and 1.0 means that the target confidence is the output of
-            ``overlap_func``.
-        label_smoothing: The epsilon parameter (weight) for class label smoothing. 0.0 means no smoothing (binary
-            targets), and 1.0 means that the target probabilities are always 0.5.
-        overlap_loss_multiplier: Overlap loss will be scaled by this value.
-        confidence_loss_multiplier: Confidence loss will be scaled by this value.
-        class_loss_multiplier: Classification loss will be scaled by this value.
+        matching: Configuration that controls how targets are assigned to anchors.
+        loss: Configuration that controls how the detection losses are computed.
         xy_scale: Eliminate "grid sensitivity" by scaling the box coordinates by this factor. Using a value > 1.0 helps
             to produce coordinate values close to one.
-        aux_weight: Weight for the loss from the auxiliary heads.
+        shape_transform: Transform applied to predicted width and height: "exp" or "square_sigmoid".
 
     """
 
@@ -1367,34 +1279,31 @@ class YOLOV7W6Network(nn.Module):
         widths: Sequence[int] = (64, 128, 256, 512, 768, 1024),
         activation: str | None = "silu",
         normalization: str | None = "batchnorm",
-        prior_shapes: PRIOR_SHAPES | None = None,
+        prior_shapes: PriorShapes | None = None,
         matching: MatchingConfig | None = None,
         loss: LossConfig | None = None,
         xy_scale: float = 1.0,
+        shape_transform: ShapeTransform = "exp",
     ) -> None:
         super().__init__()
 
         # By default use the prior shapes that have been learned from the COCO data.
         if prior_shapes is None:
             prior_shapes = [
-                (13, 17),
-                (31, 25),
-                (24, 51),
-                (61, 45),
-                (61, 45),
-                (48, 102),
-                (119, 96),
-                (97, 189),
-                (97, 189),
-                (217, 184),
-                (171, 384),
-                (324, 451),
-                (324, 451),
-                (545, 357),
-                (616, 618),
-                (1024, 1024),
+                (19, 27),
+                (44, 40),
+                (38, 94),
+                (96, 68),
+                (86, 152),
+                (180, 137),
+                (140, 301),
+                (303, 264),
+                (238, 542),
+                (436, 615),
+                (739, 380),
+                (925, 792),
             ]
-            anchors_per_cell = 4
+            anchors_per_cell = 3
         else:
             anchors_per_cell, modulo = divmod(len(prior_shapes), 4)
             if modulo != 0:
@@ -1435,7 +1344,16 @@ class YOLOV7W6Network(nn.Module):
             return nn.Sequential(OrderedDict([("channels", channels), ("upsample", upsample)]))
 
         def downsample(in_channels: int, out_channels: int) -> nn.Module:
-            return Conv(in_channels, out_channels, kernel_size=3, stride=2, activation=activation, norm=normalization)
+            # YOLOv7 uses symmetric padding, unlike Conv's default for stride 2.
+            return Conv(
+                in_channels,
+                out_channels,
+                kernel_size=3,
+                stride=2,
+                padding=1,
+                activation=activation,
+                norm=normalization,
+            )
 
         if backbone is not None:
             self.backbone = backbone
@@ -1495,23 +1413,23 @@ class YOLOV7W6Network(nn.Module):
                 range(anchors_per_cell * 3, anchors_per_cell * 4),
             ],
             num_classes=num_classes,
-            input_is_normalized=False,
             matching=matching,
             loss=loss,
             xy_scale=xy_scale,
+            shape_transform=shape_transform,
         )
 
-    def forward(self, x: Tensor, targets: PackedTargetDict | None = None) -> NETWORK_OUTPUT:
+    def forward(self, x: Tensor, targets: PackedTargetDict | None = None) -> NetworkOutput:
         image_size = get_image_size(x)
 
         c3, c4, c5, x = self.backbone(x)[-4:]
         c6 = self.spp(x)
 
-        x = torch.cat((self.upsample6(c6), self.pre5(c5)), dim=1)
+        x = torch.cat((self.pre5(c5), self.upsample6(c6)), dim=1)
         p5 = self.fpn5(x)
-        x = torch.cat((self.upsample5(p5), self.pre4(c4)), dim=1)
+        x = torch.cat((self.pre4(c4), self.upsample5(p5)), dim=1)
         p4 = self.fpn4(x)
-        x = torch.cat((self.upsample4(p4), self.pre3(c3)), dim=1)
+        x = torch.cat((self.pre3(c3), self.upsample4(p4)), dim=1)
         n3 = self.fpn3(x)
         x = torch.cat((self.downsample3(n3), p4), dim=1)
         n4 = self.pan4(x)
@@ -1611,7 +1529,7 @@ class YOLOV8Network(nn.Module):
 
         self.detect = create_distributional_distance_detection_head((w3, w4, w5), num_classes=num_classes, loss=loss)
 
-    def forward(self, x: Tensor, targets: PackedTargetDict | None = None) -> NETWORK_OUTPUT:
+    def forward(self, x: Tensor, targets: PackedTargetDict | None = None) -> NetworkOutput:
         image_size = get_image_size(x)
 
         c3, c4, x = self.backbone(x)[-3:]
@@ -1712,31 +1630,11 @@ class YOLOXNetwork(nn.Module):
             resolution. There should be `3N` tuples, where `N` is the number of anchors per spatial location. They are
             assigned to the layers from the lowest (high-resolution) to the highest (low-resolution) layer, meaning that
             you typically want to sort the shapes from the smallest to the largest.
-        matching_algorithm: Which algorithm to use for matching targets to anchors. "simota" (the SimOTA matching rule
-            from YOLOX), "tal" (task-aligned top-k matching as used in Ultralytics YOLOv8), "size" (match those prior
-            shapes, whose width and height relative to the target is below given ratio), "iou" (match all prior shapes
-            that give a high enough IoU), or "maxiou" (match the prior shape that gives the highest IoU, default).
-        matching_threshold: Threshold for "size" and "iou" matching algorithms.
-        spatial_range: The "simota" matching algorithm will restrict to anchors that are within an `N × N` grid cell
-            area centered at the target, where `N` is the value of this parameter.
-        size_range: The "simota" matching algorithm will restrict to anchors whose dimensions are no more than `N` and
-            no less than `1/N` times the target dimensions, where `N` is the value of this parameter.
-        ignore_bg_threshold: If a predictor is not responsible for predicting any target, but the prior shape has IoU
-            with some target greater than this threshold, the predictor will not be taken into account when calculating
-            the confidence loss.
-        overlap_func: A function for calculating the pairwise overlaps between two sets of boxes. Either a string or a
-            function that returns a matrix of pairwise overlaps. Valid string values are "iou", "giou", "diou", and
-            "ciou" (default).
-        predict_overlap: Balance between binary confidence targets and predicting the overlap. 0.0 means that the target
-            confidence is 1 if there's an object, and 1.0 means that the target confidence is the output of
-            ``overlap_func``.
-        label_smoothing: The epsilon parameter (weight) for class label smoothing. 0.0 means no smoothing (binary
-            targets), and 1.0 means that the target probabilities are always 0.5.
-        overlap_loss_multiplier: Overlap loss will be scaled by this value.
-        confidence_loss_multiplier: Confidence loss will be scaled by this value.
-        class_loss_multiplier: Classification loss will be scaled by this value.
+        matching: Configuration that controls how targets are assigned to anchors.
+        loss: Configuration that controls how the detection losses are computed.
         xy_scale: Eliminate "grid sensitivity" by scaling the box coordinates by this factor. Using a value > 1.0 helps
             to produce coordinate values close to one.
+        shape_transform: Transform applied to predicted width and height: "exp" or "square_sigmoid".
 
     """
 
@@ -1749,10 +1647,11 @@ class YOLOXNetwork(nn.Module):
         depth: int = 3,
         activation: str | None = "silu",
         normalization: str | None = "batchnorm",
-        prior_shapes: PRIOR_SHAPES | None = None,
+        prior_shapes: PriorShapes | None = None,
         matching: MatchingConfig | None = None,
         loss: LossConfig | None = None,
         xy_scale: float = 1.0,
+        shape_transform: ShapeTransform = "exp",
     ) -> None:
         super().__init__()
 
@@ -1816,13 +1715,13 @@ class YOLOXNetwork(nn.Module):
                 range(anchors_per_cell * 2, anchors_per_cell * 3),
             ],
             num_classes=num_classes,
-            input_is_normalized=False,
             matching=matching,
             loss=loss,
             xy_scale=xy_scale,
+            shape_transform=shape_transform,
         )
 
-    def forward(self, x: Tensor, targets: PackedTargetDict | None = None) -> NETWORK_OUTPUT:
+    def forward(self, x: Tensor, targets: PackedTargetDict | None = None) -> NetworkOutput:
         image_size = get_image_size(x)
 
         c3, c4, x = self.backbone(x)[-3:]
@@ -1846,10 +1745,11 @@ def create_network(
     architecture: str,
     num_classes: int,
     in_channels: int = 3,
-    prior_shapes: PRIOR_SHAPES | None = None,
+    prior_shapes: PriorShapes | None = None,
     matching: MatchingConfig | None = None,
     loss: LossConfig | None = None,
     xy_scale: float = 1.0,
+    shape_transform: ShapeTransform = "exp",
 ) -> nn.Module:
     """Create a YOLO network based on the given architecture name.
 
@@ -1864,6 +1764,8 @@ def create_network(
             architectures use fixed task-aligned matching and do not accept a matching configuration.
         loss: Configuration that controls how the detection losses are computed.
         xy_scale: Eliminate "grid sensitivity" by scaling the box coordinates by this factor.
+        shape_transform: Transform applied to predicted width and height: "exp" or "square_sigmoid".
+            Distributional-distance architectures reject non-default values.
 
     """
 
@@ -1933,7 +1835,9 @@ def create_network(
         if matching is not None:
             raise ValueError("YOLOv8 uses built-in task-aligned matching and does not accept matching configuration.")
         if xy_scale != 1.0:
-            raise ValueError("YOLOv8 point-distance decoding does not support xy_scale values other than 1.0.")
+            raise ValueError("YOLOv8 distributional-distance decoding does not support xy_scale values other than 1.0.")
+        if shape_transform != "exp":
+            raise ValueError("YOLOv8 distributional-distance decoding does not support shape_transform.")
         return network_class(num_classes=num_classes, in_channels=in_channels, loss=loss, **network_size)
 
     # ``**`` unpacking keeps mypy from checking the prior-shape-only keyword arguments against ``YOLOV8Network``, which
@@ -1945,6 +1849,7 @@ def create_network(
         "matching": matching,
         "loss": loss,
         "xy_scale": xy_scale,
+        "shape_transform": shape_transform,
         **network_size,
     }
     return network_class(**network_args)

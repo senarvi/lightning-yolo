@@ -146,6 +146,9 @@ def test_eval_augmentation() -> None:
     result = EvalAugmentation((8, 8))(0, source)
 
     assert result.image.shape == (8, 8, 3)
+    np.testing.assert_array_equal(result.image[:2], np.full((2, 8, 3), 114, dtype=np.uint8))
+    np.testing.assert_array_equal(result.image[2:6], np.full((4, 8, 3), 128, dtype=np.uint8))
+    np.testing.assert_allclose(result.boxes, np.array([[1.0, 3.0, 3.0, 5.0]], dtype=np.float32))
 
 
 def test_to_tensor_sample() -> None:

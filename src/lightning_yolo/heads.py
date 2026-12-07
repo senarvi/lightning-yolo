@@ -10,25 +10,24 @@ from torchvision.ops import box_convert
 from .config import LossConfig, MatchingConfig
 from .layers import Conv
 from .loss import DistributionalDistanceLoss, YOLOLoss
-from .matching_result import DenseMatchingResult
 from .target_matching import (
     HighestIoUMatching,
     IoUThresholdMatching,
-    MatchingFn,
     ShapeMatching,
     SimOTAMatching,
     SizeRatioMatching,
     TALMatching,
 )
 from .types import (
-    PREDICTIONS,
-    PRIOR_SHAPES,
+    AnchorPredictions,
     DetectionLossContribution,
     DistributionalDistancePredictions,
     PackedTargetDict,
     PriorShapeLevelPredictions,
+    PriorShapes,
+    ShapeTransform,
 )
-from .utils import anchor_points_and_strides, distance_offsets_to_boxes, global_xy, grid_centers
+from .utils import anchor_points_and_strides, distance_offsets_to_boxes, global_xy
 
 
 class PriorShapeDetectionLayer(nn.Module):
@@ -45,38 +44,39 @@ class PriorShapeDetectionLayer(nn.Module):
         loss_func: ``YOLOLoss`` object for calculating the losses.
         xy_scale: Eliminate "grid sensitivity" by scaling the box coordinates by this factor. Using a value > 1.0 helps
             to produce coordinate values close to one.
-        input_is_normalized: The input is normalized by logistic activation in the previous layer. In this case the
-            detection layer will not take the sigmoid of the coordinate and probability predictions, and the width and
-            height are scaled up so that the maximum value is four times the anchor dimension. This is used by the
-            Darknet configurations of Scaled-YOLOv4.
+        shape_transform: Transform applied to predicted width and height: "exp" or "square_sigmoid".
 
     """
 
     def __init__(
         self,
         num_classes: int,
-        prior_shapes: PRIOR_SHAPES,
-        matching_func: MatchingFn | None,
+        prior_shapes: PriorShapes,
+        matching_func: ShapeMatching | None,
         loss_func: YOLOLoss,
         xy_scale: float = 1.0,
-        input_is_normalized: bool = False,
+        shape_transform: ShapeTransform = "exp",
     ) -> None:
         super().__init__()
 
+        if shape_transform not in ("exp", "square_sigmoid"):
+            raise ValueError(f"Unknown shape transform: {shape_transform}.")
+
         self.num_classes = num_classes
         self.prior_shapes = prior_shapes
+        self.register_buffer("_prior_shapes_tensor", torch.tensor(prior_shapes, dtype=torch.float32), persistent=False)
+        self._prior_shapes_tensor: Tensor
         self.matching_func = matching_func
         self.loss_func = loss_func
         self.xy_scale = xy_scale
-        self.input_is_normalized = input_is_normalized
+        self.shape_transform = shape_transform
 
     def forward(self, x: Tensor, image_size: Tensor) -> PriorShapeLevelPredictions:
         """Decode one feature level into a structured prediction representation.
 
         Maps cell-local coordinates to global coordinates in the image space, scales the bounding boxes with the
-        anchors, converts the center coordinates to corner coordinates, and maps public detections to the `]0, 1[`
-        probability range using sigmoid. The returned training predictions preserve unnormalized confidence and class
-        logits when ``input_is_normalized`` is ``False``, so the loss can use ``binary_cross_entropy_with_logits``.
+        prior shapes, and converts center coordinates to corner coordinates. Confidence and class logits are preserved
+        so the loss can use ``binary_cross_entropy_with_logits``.
 
         Args:
             x: The output from the previous layer. The size of this tensor has to be
@@ -97,80 +97,54 @@ class PriorShapeDetectionLayer(nn.Module):
                 f"{len(self.prior_shapes)} prior box dimensions are defined for this layer."
             )
 
+        anchor_points, strides = anchor_points_and_strides([x], image_size)
+
         # Reshape the output to have the bounding box attributes of each grid cell on its own row.
         x = x.permute(0, 2, 3, 1)  # [batch_size, height, width, anchors_per_cell * num_attrs]
         x = x.view(batch_size, height, width, anchors_per_cell, num_attrs)
 
-        # Take the sigmoid of the bounding box coordinates, confidence score, and class probabilities, unless the input
-        # is normalized by the previous layer activation. Confidence and class losses use the unnormalized values when
-        # available, so YOLOLoss can apply binary_cross_entropy_with_logits.
-        norm_x = x if self.input_is_normalized else torch.sigmoid(x)
-        xy = norm_x[..., :2]
+        # Take the sigmoid of the bounding box coordinates. Confidence and class losses use the unnormalized values, so
+        # YOLOLoss can apply binary_cross_entropy_with_logits. PriorShapeLevelPredictions.as_output() applies sigmoid to
+        # those logits when producing the output probabilities.
+        xy = torch.sigmoid(x[..., :2])
         wh = x[..., 2:4]
         confidence = x[..., 4]
-        norm_confidence = norm_x[..., 4]
-        classprob = x[..., 5:]
-        norm_classprob = norm_x[..., 5:]
+        class_logits = x[..., 5:]
 
         # Eliminate grid sensitivity. The previous layer should output extremely high values for the sigmoid to produce
         # x/y coordinates close to one. YOLOv4 solves this by scaling the x/y coordinates.
         xy = xy * self.xy_scale - 0.5 * (self.xy_scale - 1)
 
         image_xy = global_xy(xy, image_size)
-        prior_shapes = torch.tensor(self.prior_shapes, dtype=wh.dtype, device=wh.device)
-        image_wh = 4 * torch.square(wh) * prior_shapes if self.input_is_normalized else torch.exp(wh) * prior_shapes
+        prior_shapes = self._prior_shapes_tensor.to(dtype=wh.dtype)
+        if self.shape_transform == "square_sigmoid":
+            image_wh = torch.square(2 * torch.sigmoid(wh)) * prior_shapes
+        else:
+            image_wh = torch.exp(wh) * prior_shapes
         box = torch.cat((image_xy, image_wh), -1)
         box = box_convert(box, in_fmt="cxcywh", out_fmt="xyxy")
-        output = torch.cat((box, norm_confidence.unsqueeze(-1), norm_classprob), -1)
-        output = output.reshape(batch_size, height * width * anchors_per_cell, self.num_classes + 5)
 
-        grid_size = torch.tensor([width, height], device=x.device)
-        grid_to_image = torch.true_divide(image_size, grid_size)
-        anchor_points = grid_centers(grid_size).view(-1, 2) * grid_to_image
-        anchor_points = anchor_points[:, None, :].expand(-1, anchors_per_cell, -1).reshape(-1, 2)
-
-        return PriorShapeLevelPredictions(
-            detections=output,
-            boxes=box.reshape(batch_size, -1, 4),
-            confidences=confidence.reshape(batch_size, -1),
-            classprobs=classprob.reshape(batch_size, -1, self.num_classes),
-            anchor_points=anchor_points,
-            spatial_shape=(height, width, anchors_per_cell),
+        # The anchors are ordered by grid cell, and the anchors of a grid cell by prior shape.
+        anchor_preds = AnchorPredictions(
+            preds={
+                "boxes": box.reshape(batch_size, -1, 4),
+                "confidences": confidence.reshape(batch_size, -1),
+                "class_logits": class_logits.reshape(batch_size, -1, self.num_classes),
+            },
+            anchor_points=anchor_points.repeat_interleave(anchors_per_cell, dim=0),
+            strides=strides.repeat_interleave(anchors_per_cell, dim=0),
+            prior_shapes=self._prior_shapes_tensor.repeat(height * width, 1),
         )
-
-
-def _pool_level_predictions(levels: Sequence[PriorShapeLevelPredictions]) -> PREDICTIONS:
-    """Concatenates every level's per-image predictions into a single flat anchor axis.
-
-    Anchors are concatenated in level order, each level flattened in row-major grid order. This matches the anchor
-    index space produced by :class:`~lightning_yolo.target_matching.SimOTAMatching` and by the head-level
-    task-aligned matcher, so the pooled predictions can be indexed directly with their assignments.
-
-    Args:
-        levels: Decoded predictions for each detection level.
-
-    Returns:
-        One prediction dictionary per image, each holding boxes, confidences, and class scores for all anchors.
-
-    """
-    num_images = levels[0].boxes.shape[0]
-    return [
-        {
-            "boxes": torch.cat([level.boxes[image_idx] for level in levels], dim=0),
-            "confidences": torch.cat([level.confidences[image_idx] for level in levels], dim=0),
-            "classprobs": torch.cat([level.classprobs[image_idx] for level in levels], dim=0),
-        }
-        for image_idx in range(num_images)
-    ]
+        return PriorShapeLevelPredictions(preds=anchor_preds, grid_shape=(height, width, anchors_per_cell))
 
 
 class PriorShapeDetectionHead(nn.Module):
     """Detection head for native YOLO architectures with multiple feature levels.
 
-    Owns all detection layers and applies the appropriate assignment strategy. Task-aligned matching operates on the
-    whole head: a single matcher is passed as ``matching_func`` and assigns targets across the concatenated candidates
-    of every level. All other matchers are per-level and live in the individual detection layers, whose
-    ``matching_func`` is used to match each level independently with its own prior shapes and grid geometry.
+    Owns all detection layers and applies the appropriate assignment strategy. The global matchers (task-aligned and
+    SimOTA) operate on the whole head: a single matcher is passed as ``matching_func`` and assigns targets across the
+    concatenated anchors of every level. The shape matchers are per-level and live in the individual detection layers,
+    whose ``matching_func`` is used to match each level independently with its own prior shapes and grid geometry.
 
     This class bundles what would otherwise be separate per-level ``PriorShapeDetectionLayer`` modules plus an external
     criterion, removing the need for a separate ``DetectionCriterion`` object in the network.
@@ -206,53 +180,41 @@ class PriorShapeDetectionHead(nn.Module):
 
         """
         levels = [layer(feat, image_size) for layer, feat in zip(self.layers, features, strict=True)]
-        detections = [level.detections for level in levels]
+        detections = [level.as_output() for level in levels]
 
         if targets is None:
             return detections, []
 
         first = self.layers[0]
 
-        if isinstance(self.matching_func, TALMatching):
-            predictions = _pool_level_predictions(levels)
-            anchor_points = torch.cat([level.anchor_points for level in levels], dim=0)
-            matching_result = self.matching_func(
-                preds=predictions,
-                targets=targets,
-                anchor_points=anchor_points,
-                input_is_normalized=first.input_is_normalized,
-            )
-            return detections, [first.loss_func(matching_result, predictions, first.input_is_normalized, image_size)]
+        if self.matching_func is None:
+            losses = []
+            for layer, level in zip(self.layers, levels, strict=True):
+                assert layer.matching_func is not None, (
+                    "A per-level matcher is required when the head has no head-level matcher."
+                )
+                level_match = layer.matching_func(level.as_grid(), targets, image_size)
+                losses.append(layer.loss_func(level.preds.preds, level_match, image_size))
+            return detections, losses
 
-        if isinstance(self.matching_func, SimOTAMatching):
-            predictions = _pool_level_predictions(levels)
-            matching_result = self.matching_func(
-                [level.as_grid() for level in levels], targets, image_size, first.input_is_normalized
-            )
-            return detections, [first.loss_func(matching_result, predictions, first.input_is_normalized, image_size)]
-
-        losses = []
-        for layer, level in zip(self.layers, levels, strict=True):
-            assert layer.matching_func is not None, (
-                "A per-level matcher is required when the head has no head-level matcher."
-            )
-            preds = level.as_grid()
-            matching_result = layer.matching_func(preds, targets, image_size, layer.input_is_normalized)
-            losses.append(layer.loss_func(matching_result, preds, layer.input_is_normalized, image_size))
-        return detections, losses
+        anchor_preds = AnchorPredictions.cat([level.preds for level in levels])
+        matching_result = self.matching_func(anchor_preds, targets)
+        return detections, [first.loss_func(anchor_preds.preds, matching_result, image_size)]
 
 
 class PriorShapeDetectionHeadWithAux(nn.Module):
     """Multi-level detection head combining lead and auxiliary layers for deep supervision.
 
     The lead layers determine the target assignment and the auxiliary layers compute their own prediction losses,
-    scaled by ``aux_weight``. With SimOTA, the assignment is solved once per image over the pooled candidates of all
-    levels: one assignment for the lead head, and one from the same lead predictions with a wider candidate range for
-    the auxiliary head. Shape-based matchers instead assign each level independently. This pattern is used by YOLOv7.
+    scaled by ``aux_weight``. With SimOTA, the assignment is solved once per image over the anchors of all levels, using
+    the lead predictions: one assignment for the lead head, and one with a wider candidate area for the auxiliary head.
+    Shape-based matchers instead assign each level independently. This pattern is used by YOLOv7.
 
     Args:
         layers: The per-level lead detection layers.
         aux_layers: The per-level auxiliary detection layers, ordered like ``layers``.
+        matching_func: A SimOTA matcher that assigns targets for both the lead and the auxiliary head. When ``None``,
+            each layer uses its own ``matching_func`` instead.
         aux_weight: Weight for the loss from the auxiliary head.
 
     """
@@ -261,8 +223,7 @@ class PriorShapeDetectionHeadWithAux(nn.Module):
         self,
         layers: Sequence[PriorShapeDetectionLayer],
         aux_layers: Sequence[PriorShapeDetectionLayer],
-        lead_matching: SimOTAMatching | None = None,
-        aux_matching: SimOTAMatching | None = None,
+        matching_func: SimOTAMatching | None = None,
         aux_weight: float = 0.25,
     ) -> None:
         super().__init__()
@@ -272,10 +233,7 @@ class PriorShapeDetectionHeadWithAux(nn.Module):
             raise ValueError("Lead and auxiliary heads require the same number of detection layers.")
         self.layers = cast(Sequence[PriorShapeDetectionLayer], nn.ModuleList(layers))
         self.aux_layers = cast(Sequence[PriorShapeDetectionLayer], nn.ModuleList(aux_layers))
-        # SimOTA assigns targets once per image across all levels. When the matchers are ``None``, the layers carry
-        # shape-based matchers that assign each level independently.
-        self.lead_matching = lead_matching
-        self.aux_matching = aux_matching
+        self.matching_func = matching_func
         self.aux_weight = aux_weight
 
     def forward(
@@ -287,8 +245,8 @@ class PriorShapeDetectionHeadWithAux(nn.Module):
     ) -> tuple[list[Tensor], list[DetectionLossContribution]]:
         """Decodes all lead feature levels and computes lead and auxiliary losses if targets are provided.
 
-        If ``targets`` is given, each lead layer determines which predictions are matched to targets and the
-        corresponding auxiliary layer uses the same lead predictions for its assignment.
+        If ``targets`` is given, the lead predictions are matched to the targets, and the losses are calculated from
+        both the lead and the auxiliary predictions.
 
         Args:
             features: Feature tensors for the lead detection layers.
@@ -301,50 +259,39 @@ class PriorShapeDetectionHeadWithAux(nn.Module):
 
         """
         levels = [layer(feat, image_size) for layer, feat in zip(self.layers, features, strict=True)]
-        detections = [level.detections for level in levels]
+        detections = [level.as_output() for level in levels]
 
         if targets is None:
             return detections, []
 
-        if self.lead_matching is not None and self.aux_matching is not None:
+        aux_levels = [layer(feat, image_size) for layer, feat in zip(self.aux_layers, aux_features, strict=True)]
+
+        if self.matching_func is not None:
             lead = self.layers[0]
             aux = self.aux_layers[0]
-            lead_grids = [level.as_grid() for level in levels]
-
-            # Lead head: one global SimOTA assignment per image over the candidates of all levels.
-            lead_predictions = _pool_level_predictions(levels)
-            lead_match = self.lead_matching(lead_grids, targets, image_size, lead.input_is_normalized)
-            lead_loss = lead.loss_func(lead_match, lead_predictions, lead.input_is_normalized, image_size)
-
-            # Auxiliary head: assign from the same lead predictions with a wider candidate range, but supervise the
-            # auxiliary outputs.
-            aux_levels = [layer(feat, image_size) for layer, feat in zip(self.aux_layers, aux_features, strict=True)]
-            aux_predictions = _pool_level_predictions(aux_levels)
-            aux_match = self.aux_matching(lead_grids, targets, image_size, aux.input_is_normalized)
-            aux_loss = aux.loss_func(aux_match, aux_predictions, aux.input_is_normalized, image_size)
-
+            lead_preds = AnchorPredictions.cat([level.preds for level in levels])
+            aux_preds = AnchorPredictions.cat([level.preds for level in aux_levels])
+            lead_match, aux_match = self.matching_func.match_with_aux(lead_preds, targets)
+            lead_loss = lead.loss_func(lead_preds.preds, lead_match, image_size)
+            aux_loss = aux.loss_func(aux_preds.preds, aux_match, image_size)
             return detections, [lead_loss, aux_loss.scaled(self.aux_weight)]
 
         # Shape-based matchers assign each level independently.
         losses = []
-        for layer, aux_layer, level, aux_feature in zip(
-            self.layers, self.aux_layers, levels, aux_features, strict=True
-        ):
+        for layer, aux_layer, level, aux_level in zip(self.layers, self.aux_layers, levels, aux_levels, strict=True):
             lead_matching_func = layer.matching_func
             aux_matching_func = aux_layer.matching_func
             assert lead_matching_func is not None, "Auxiliary detection heads require per-level matchers."
             assert aux_matching_func is not None, "Auxiliary detection heads require per-level matchers."
-            preds = level.as_grid()
+            grid = level.as_grid()
 
             # Match lead head predictions to targets and calculate losses from lead head outputs.
-            matching_result = lead_matching_func(preds, targets, image_size, layer.input_is_normalized)
-            losses.append(layer.loss_func(matching_result, preds, layer.input_is_normalized, image_size))
+            matching_result = lead_matching_func(grid, targets, image_size)
+            losses.append(layer.loss_func(level.preds.preds, matching_result, image_size))
 
             # Match lead head predictions to targets and calculate losses from auxiliary head outputs.
-            aux_level = aux_layer(aux_feature, image_size)
-            aux_preds = aux_level.as_grid()
-            aux_matching_result = aux_matching_func(preds, targets, image_size, aux_layer.input_is_normalized)
-            aux_loss = aux_layer.loss_func(aux_matching_result, aux_preds, aux_layer.input_is_normalized, image_size)
+            aux_matching_result = aux_matching_func(grid, targets, image_size)
+            aux_loss = aux_layer.loss_func(aux_level.preds.preds, aux_matching_result, image_size)
             losses.append(aux_loss.scaled(self.aux_weight))
         return detections, losses
 
@@ -439,8 +386,6 @@ class DistributionalDistanceDetectionHead(nn.Module):
             for channels in input_channels
         ])
         self.dfl_expectation = DFLExpectation(num_dfl_bins)
-        self._geometry_cache_key: tuple | None = None
-        self._geometry_cache: tuple[Tensor, Tensor] | None = None
 
         self.initialize_output_biases(strides)
 
@@ -477,28 +422,13 @@ class DistributionalDistanceDetectionHead(nn.Module):
         """
         predictions = self.predict(features, image_size)
         if targets is None:
-            return [predictions.detections], []
+            return [predictions.as_output()], []
 
-        batch_size, num_preds, _ = predictions.class_logits.shape
-        matcher_predictions: PREDICTIONS = [
-            {
-                "boxes": predictions.pixel_boxes[image_idx],
-                "confidences": predictions.pixel_boxes.new_ones(num_preds),
-                "classprobs": predictions.class_logits[image_idx],
-            }
-            for image_idx in range(batch_size)
-        ]
-        matching_result = self.matching_func(
-            matcher_predictions,
-            targets,
-            anchor_points=predictions.anchor_points * predictions.strides,
-            input_is_normalized=False,
-        )
-        assert isinstance(matching_result, DenseMatchingResult)
-        return [predictions.detections], [self.loss_func(predictions, matching_result)]
+        matching_result = self.matching_func(predictions.preds, targets)
+        return [predictions.as_output()], [self.loss_func(predictions, matching_result)]
 
     def predict(self, features: Sequence[Tensor], image_size: Tensor) -> DistributionalDistancePredictions:
-        """Decode feature levels into public detections and raw training logits.
+        """Decode feature levels into predictions and raw training logits.
 
         Reduced-precision branch outputs are promoted to float32 before decoding to preserve box coordinates and
         numerical stability in matching, losses, and postprocessing.
@@ -508,7 +438,7 @@ class DistributionalDistanceDetectionHead(nn.Module):
             image_size: Image width and height in pixels as an `(x, y)` tensor.
 
         Returns:
-            Public detections, raw logits, decoded boxes, anchor points, and strides.
+            Training predictions with the anchor geometry and raw distance-bin logits.
 
         """
         if len(features) != len(self.box_branches):
@@ -527,67 +457,34 @@ class DistributionalDistanceDetectionHead(nn.Module):
         dfl_logits = flattened[..., : 4 * self.num_dfl_bins]
         class_logits = flattened[..., 4 * self.num_dfl_bins :]
 
-        anchor_points, strides = self._geometry(features, image_size)
-        distances = self.dfl_expectation(dfl_logits)
-        grid_boxes = distance_offsets_to_boxes(distances, anchor_points)
-        pixel_boxes = grid_boxes * strides
-        confidence = torch.ones((*pixel_boxes.shape[:2], 1), dtype=pixel_boxes.dtype, device=pixel_boxes.device)
-        detections = torch.cat((pixel_boxes, confidence, class_logits.sigmoid()), dim=-1)
+        anchor_points, strides = anchor_points_and_strides(features, image_size)
+        # The distances are predicted in grid cell units.
+        distances = self.dfl_expectation(dfl_logits) * strides.repeat(1, 2)
+        boxes = distance_offsets_to_boxes(distances, anchor_points)
+        confidences = boxes.new_ones(boxes.shape[:2])
 
-        return DistributionalDistancePredictions(
-            detections=detections,
-            pixel_boxes=pixel_boxes,
-            grid_boxes=grid_boxes,
-            dfl_logits=dfl_logits,
-            class_logits=class_logits,
+        anchor_preds = AnchorPredictions(
+            preds={"boxes": boxes, "confidences": confidences, "class_logits": class_logits},
             anchor_points=anchor_points,
             strides=strides,
+            prior_shapes=None,
         )
-
-    def _geometry(self, features: Sequence[Tensor], image_size: Tensor) -> tuple[Tensor, Tensor]:
-        """Return anchor points and strides for the current feature geometry.
-
-        Args:
-            features: Feature tensors for each detection level.
-            image_size: Image width and height in pixels as an `(x, y)` tensor.
-
-        Returns:
-            Anchor points in grid coordinates and one stride value per point.
-
-        """
-        if torch.compiler.is_compiling():
-            return anchor_points_and_strides(features, image_size)
-
-        # The strides depend on ``image_size`` (stride = image_size / grid), so the image size is part of the key.
-        # Otherwise multi-resolution training that reuses identical feature-map shapes for different input sizes would
-        # return stale strides.
-        key = (
-            tuple((feature.shape[-2], feature.shape[-1]) for feature in features),
-            tuple(image_size.flatten().tolist()),
-            features[0].dtype,
-            features[0].device,
-        )
-        if key != self._geometry_cache_key:
-            self._geometry_cache = anchor_points_and_strides(features, image_size)
-            self._geometry_cache_key = key
-        assert self._geometry_cache is not None
-        return self._geometry_cache
+        return DistributionalDistancePredictions(preds=anchor_preds, dfl_logits=dfl_logits)
 
 
 def create_prior_shape_detection_layer(
-    prior_shapes: PRIOR_SHAPES,
+    prior_shapes: PriorShapes,
     prior_shape_idxs: Sequence[int],
     num_classes: int,
     matching: MatchingConfig | None = None,
     loss: LossConfig | None = None,
     xy_scale: float = 1.0,
-    input_is_normalized: bool = False,
+    shape_transform: ShapeTransform = "exp",
 ) -> PriorShapeDetectionLayer:
     """Creates a detection layer module and the required loss function and target matching objects.
 
-    Task-aligned matching ("tal") is applied by the :class:`PriorShapeDetectionHead` across all levels, so the returned
-    layer has ``matching_func`` set to ``None`` in that case; :func:`create_prior_shape_detection_head` builds the
-    head-level matcher.
+    Task-aligned ("tal") and SimOTA ("simota") matching are applied by the detection head across all levels, so the
+    returned layer has ``matching_func`` set to ``None`` in those cases; the head factory builds the head-level matcher.
 
     Args:
         prior_shapes: A list of all the prior box dimensions, used for scaling the predicted dimensions and possibly for
@@ -600,10 +497,7 @@ def create_prior_shape_detection_layer(
         loss: Configuration that controls how the detection losses are computed.
         xy_scale: Eliminate "grid sensitivity" by scaling the box coordinates by this factor. Using a value > 1.0 helps
             to produce coordinate values close to one.
-        input_is_normalized: The input is normalized by logistic activation in the previous layer. In this case the
-            detection layer will not take the sigmoid of the coordinate and probability predictions, and the width and
-            height are scaled up so that the maximum value is four times the anchor dimension. This is used by the
-            Darknet configurations of Scaled-YOLOv4.
+        shape_transform: Transform applied to predicted width and height: "exp" or "square_sigmoid".
 
     """
     matching = (matching or MatchingConfig()).with_defaults()
@@ -650,69 +544,24 @@ def create_prior_shape_detection_layer(
         matching_func=matching_func,
         loss_func=loss_func,
         xy_scale=xy_scale,
-        input_is_normalized=input_is_normalized,
-    )
-
-
-def _create_simota_matching(
-    prior_shapes: PRIOR_SHAPES,
-    prior_shape_idxs: Sequence[Sequence[int]],
-    matching: MatchingConfig,
-    loss: LossConfig | None,
-    spatial_range: float,
-) -> SimOTAMatching:
-    """Builds a head-level SimOTA matcher that assigns targets across all feature levels at once.
-
-    Args:
-        prior_shapes: All prior box dimensions in the network input resolution.
-        prior_shape_idxs: For each feature level, the indices into ``prior_shapes`` used by that level.
-        matching: Matching configuration; its ``size_range`` and ``ignore_bg_threshold`` are used.
-        loss: Loss configuration used to build the matching cost function.
-        spatial_range: Candidate spatial range for this matcher. The lead and auxiliary heads use different values.
-
-    Returns:
-        A SimOTA matcher spanning every feature level.
-
-    """
-    resolved_matching = matching.with_defaults()
-    resolved_loss = (loss or LossConfig()).with_defaults()
-    assert resolved_matching.ignore_bg_threshold is not None
-    assert resolved_loss.overlap_func is not None
-    assert resolved_loss.overlap_multiplier is not None
-    assert resolved_loss.confidence_multiplier is not None
-    assert resolved_loss.class_multiplier is not None
-    cost_func = YOLOLoss(
-        resolved_loss.overlap_func,
-        None,
-        None,
-        resolved_loss.overlap_multiplier,
-        resolved_loss.confidence_multiplier,
-        resolved_loss.class_multiplier,
-    )
-    return SimOTAMatching(
-        prior_shapes,
-        prior_shape_idxs,
-        cost_func,
-        spatial_range,
-        resolved_matching.size_range,
-        resolved_matching.ignore_bg_threshold,
+        shape_transform=shape_transform,
     )
 
 
 def create_prior_shape_detection_head(
-    prior_shapes: PRIOR_SHAPES,
+    prior_shapes: PriorShapes,
     prior_shape_idxs: Sequence[Sequence[int]],
     num_classes: int,
     matching: MatchingConfig | None = None,
     loss: LossConfig | None = None,
     xy_scale: float = 1.0,
-    input_is_normalized: bool = False,
+    shape_transform: ShapeTransform = "exp",
 ) -> PriorShapeDetectionHead:
     """Creates a multi-level detection head with the appropriate matching strategy.
 
-    Each feature level gets a :class:`PriorShapeDetectionLayer`. For task-aligned matching, a single
-    :class:`TALMatching` is created and given to the head, which assigns targets across all levels at once; the
-    per-level layers then carry no matcher. For all other algorithms, each layer carries its own per-level matcher.
+    Each feature level gets a :class:`PriorShapeDetectionLayer`. For task-aligned and SimOTA matching, a single matcher
+    is created and given to the head, which assigns targets across all levels at once; the per-level layers then carry
+    no matcher. For all other algorithms, each layer carries its own per-level matcher.
 
     Args:
         prior_shapes: A list of all the prior box dimensions in the network input resolution.
@@ -721,13 +570,14 @@ def create_prior_shape_detection_head(
         matching: Configuration that controls how targets are assigned to anchors.
         loss: Configuration that controls how the detection losses are computed.
         xy_scale: Eliminate "grid sensitivity" by scaling the box coordinates by this factor.
-        input_is_normalized: Whether the previous layer normalizes its output by a logistic activation.
+        shape_transform: Transform applied to predicted width and height: "exp" or "square_sigmoid".
 
     Returns:
         A detection head that owns the per-level layers and the matching strategy.
 
     """
-    matching = matching or MatchingConfig()
+    matching = (matching or MatchingConfig()).with_defaults()
+    assert matching.ignore_bg_threshold is not None
     layers = [
         create_prior_shape_detection_layer(
             prior_shapes=prior_shapes,
@@ -736,38 +586,36 @@ def create_prior_shape_detection_head(
             matching=matching,
             loss=loss,
             xy_scale=xy_scale,
-            input_is_normalized=input_is_normalized,
+            shape_transform=shape_transform,
         )
         for level_prior_shape_idxs in prior_shape_idxs
     ]
 
     matching_func: TALMatching | SimOTAMatching | None = None
     if matching.algorithm == "tal":
-        resolved = matching.with_defaults()
-        assert resolved.ignore_bg_threshold is not None
         matching_func = TALMatching(
             topk=matching.tal_topk,
             alpha=matching.tal_alpha,
             beta=matching.tal_beta,
             min_candidate_box_size=matching.tal_min_candidate_box_size,
-            ignore_bg_threshold=resolved.ignore_bg_threshold,
+            ignore_bg_threshold=matching.ignore_bg_threshold,
         )
     elif matching.algorithm == "simota":
-        # SimOTA assigns targets once per image across all levels, reproducing upstream YOLOX/YOLOv7.
-        matching_func = _create_simota_matching(prior_shapes, prior_shape_idxs, matching, loss, matching.spatial_range)
+        matching_func = SimOTAMatching(
+            matching.spatial_range, matching.size_range, matching.dynamic_k_topk, matching.ignore_bg_threshold
+        )
     return PriorShapeDetectionHead(layers, matching_func)
 
 
 def create_prior_shape_detection_head_with_aux(
-    prior_shapes: PRIOR_SHAPES,
+    prior_shapes: PriorShapes,
     prior_shape_idxs: Sequence[Sequence[int]],
     num_classes: int,
     matching: MatchingConfig | None = None,
     loss: LossConfig | None = None,
-    aux_spatial_range: float = 3.0,
     aux_weight: float = 0.25,
     xy_scale: float = 1.0,
-    input_is_normalized: bool = False,
+    shape_transform: ShapeTransform = "exp",
 ) -> PriorShapeDetectionHeadWithAux:
     """Creates a multi-level detection head with lead and auxiliary layers.
 
@@ -777,10 +625,9 @@ def create_prior_shape_detection_head_with_aux(
         num_classes: Number of classes predicted by the head.
         matching: Configuration that controls target assignment for the lead layers.
         loss: Configuration that controls detection losses.
-        aux_spatial_range: Spatial candidate range used by the auxiliary matcher.
         aux_weight: Weight for auxiliary loss contributions.
         xy_scale: Scale factor used to reduce grid sensitivity.
-        input_is_normalized: Whether previous layers normalize their outputs with logistic activation.
+        shape_transform: Transform applied to predicted width and height: "exp" or "square_sigmoid".
 
     Returns:
         A multi-level detection head containing parallel lead and auxiliary layers.
@@ -789,7 +636,8 @@ def create_prior_shape_detection_head_with_aux(
         ValueError: If task-aligned matching is requested for the auxiliary head.
 
     """
-    matching = matching or MatchingConfig()
+    matching = (matching or MatchingConfig()).with_defaults()
+    assert matching.ignore_bg_threshold is not None
     if matching.algorithm == "tal":
         raise ValueError(
             "Auxiliary detection heads do not support task-aligned matching ('tal'). Use 'simota' instead."
@@ -804,19 +652,19 @@ def create_prior_shape_detection_head_with_aux(
                 matching=layer_matching,
                 loss=loss,
                 xy_scale=xy_scale,
-                input_is_normalized=input_is_normalized,
+                shape_transform=shape_transform,
             )
             for level_prior_shape_idxs in prior_shape_idxs
         ]
 
     layers = create_layers(matching)
     aux_layers = create_layers(matching)
-    lead_matching = None
-    aux_matching = None
+    matching_func = None
     if matching.algorithm == "simota":
-        lead_matching = _create_simota_matching(prior_shapes, prior_shape_idxs, matching, loss, matching.spatial_range)
-        aux_matching = _create_simota_matching(prior_shapes, prior_shape_idxs, matching, loss, aux_spatial_range)
-    return PriorShapeDetectionHeadWithAux(layers, aux_layers, lead_matching, aux_matching, aux_weight)
+        matching_func = SimOTAMatching(
+            matching.spatial_range, matching.size_range, matching.dynamic_k_topk, matching.ignore_bg_threshold
+        )
+    return PriorShapeDetectionHeadWithAux(layers, aux_layers, matching_func, aux_weight)
 
 
 def create_distributional_distance_detection_head(

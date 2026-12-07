@@ -90,12 +90,14 @@ class LetterBox:
     Args:
         image_size: Output size as ``(width, height)``.
         fill: Constant pad value.
+        scaleup: Whether images smaller than the output size are enlarged.
 
     """
 
-    def __init__(self, image_size: tuple[int, int], fill: int = 114) -> None:
+    def __init__(self, image_size: tuple[int, int], fill: int = 114, scaleup: bool = True) -> None:
         self.width, self.height = image_size
         self.fill = fill
+        self.scaleup = scaleup
 
     def __call__(self, sample: Sample) -> Sample:
         """Letterboxes one sample.
@@ -111,6 +113,8 @@ class LetterBox:
         boxes = sample.boxes
         input_height, input_width = image.shape[:2]
         scale = min(self.height / input_height, self.width / input_width)
+        if not self.scaleup:
+            scale = min(scale, 1.0)
         resized_height = round(input_height * scale)
         resized_width = round(input_width * scale)
         if (resized_height, resized_width) != (input_height, input_width):
@@ -517,7 +521,7 @@ class TrainAugmentation:
 
 
 class EvalAugmentation:
-    """Evaluation augmentation: letterbox to the target size and clip boxes.
+    """Evaluation augmentation: letterbox without enlarging and clip boxes.
 
     Args:
         image_size: Output size as ``(width, height)``.
@@ -526,7 +530,7 @@ class EvalAugmentation:
     """
 
     def __init__(self, image_size: tuple[int, int], fill: int = 114) -> None:
-        self._letterbox = LetterBox(image_size, fill=fill)
+        self._letterbox = LetterBox(image_size, fill=fill, scaleup=False)
         self._sanitize = SanitizeBoxes()
 
     def __call__(self, index: int, source: SampleSource) -> Sample:

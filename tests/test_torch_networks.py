@@ -4,6 +4,7 @@ from torch.optim import SGD
 
 from lightning_yolo.batching import pack_targets
 from lightning_yolo.config import LossConfig
+from lightning_yolo.heads import PriorShapeDetectionLayer
 from lightning_yolo.torch_networks import create_network
 from lightning_yolo.types import PackedTargetDict
 
@@ -93,6 +94,15 @@ def test_create_network_yolov8n() -> None:
     assert detections[0].shape == (1, 8400, 85)
     assert detections[0][..., 4].eq(1).all()
     assert sum(parameter.numel() for parameter in model.parameters()) == 3_157_184
+
+
+@pytest.mark.parametrize("architecture", ["yolov4-tiny", "yolov4-p6", "yolov5n", "yolov7-w6", "yolox-tiny"])
+def test_create_network_shape_transform(architecture: str) -> None:
+    model = create_network(architecture, num_classes=2, shape_transform="square_sigmoid")
+
+    layers = [module for module in model.modules() if isinstance(module, PriorShapeDetectionLayer)]
+    assert layers
+    assert all(layer.shape_transform == "square_sigmoid" for layer in layers)
 
 
 @pytest.mark.parametrize(

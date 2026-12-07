@@ -17,6 +17,7 @@ from collections import defaultdict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 from urllib.request import urlretrieve
 
 import cv2
@@ -30,7 +31,7 @@ from torch.utils.data import DataLoader, Dataset
 
 from .batching import collate_packed_batch
 from .transforms import EvalAugmentation, Sample, TrainAugmentation, copy_sample, to_tensor_sample
-from .types import BATCH, TargetDict
+from .types import Batch, TargetDict
 
 # OpenCV's internal thread pool oversubscribes CPU cores when several DataLoader workers decode and augment images in
 # parallel. Keep each worker single-threaded so throughput scales with the worker count instead of fighting it.
@@ -56,38 +57,56 @@ def _seed_worker(worker_id: int) -> None:
     random.seed(seed)
 
 
+class ImageAnnotations(NamedTuple):
+    """The annotations of one image in original-image pixels.
+
+    Attributes:
+        boxes: Bounding boxes shaped ``[N, 4]`` with dtype float32 in `(x1, y1, x2, y2)` pixel coordinates.
+        labels: Zero-based class labels shaped ``[N]`` with dtype int64.
+        iscrowds: COCO crowd flags shaped ``[N]`` with dtype int64. A crowd annotation marks a region containing many
+            objects. It is not a training target, but COCO evaluation ignores the detections that match it.
+
+    """
+
+    boxes: np.ndarray
+    labels: np.ndarray
+    iscrowds: np.ndarray
+
+    def without_crowd(self) -> ImageAnnotations:
+        """Removes the crowd annotations.
+
+        Returns:
+            The annotations that are not flagged as crowd.
+
+        """
+        keep = self.iscrowds == 0
+        return ImageAnnotations(self.boxes[keep], self.labels[keep], self.iscrowds[keep])
+
+
 def convert_annotations(
-    annotations: list[dict],
-    width: int,
-    height: int,
-    category_id_to_label: Mapping[int, int],
-    include_crowd: bool = False,
-) -> tuple[np.ndarray, np.ndarray]:
+    annotations: list[dict], width: int, height: int, category_id_to_label: Mapping[int, int]
+) -> ImageAnnotations:
     """Converts one image's COCO annotations into boxes and labels in original-image pixels.
 
     When a polygon segmentation is present the box is taken from the polygon extents, otherwise from the stored
-    bounding box. Boxes are clamped to the image and duplicate ``(label, box)`` rows are dropped.
+    bounding box. Boxes are clamped to the image and duplicate ``(label, iscrowd, box)`` rows are dropped.
 
     Args:
         annotations: Raw COCO annotations for one image.
         width: Image width in pixels.
         height: Image height in pixels.
         category_id_to_label: Mapping from COCO category IDs to zero-based class labels.
-        include_crowd: Whether to keep annotations flagged as crowd.
 
     Returns:
-        A tuple ``(boxes, labels)`` where ``boxes`` is ``(N, 4)`` float32 `(x1, y1, x2, y2)` pixels and
-        ``labels`` is ``(N,)`` int64.
+        The boxes, labels, and crowd flags of the image.
 
     """
     boxes: list[list[float]] = []
     labels: list[int] = []
-    seen: set[tuple[int, float, float, float, float]] = set()
+    iscrowds: list[int] = []
+    seen: set[tuple[int, bool, float, float, float, float]] = set()
 
     for annotation in annotations:
-        if not include_crowd and annotation.get("iscrowd", 0):
-            continue
-
         x, y, w, h = annotation["bbox"]
         if w <= 0 or h <= 0:
             continue
@@ -113,16 +132,20 @@ def convert_annotations(
             continue
 
         label = category_id_to_label[int(annotation["category_id"])]
-        row = (label, x1, y1, x2, y2)
+        iscrowd = bool(annotation.get("iscrowd", 0))
+        row = (label, iscrowd, x1, y1, x2, y2)
         if row in seen:
             continue
         seen.add(row)
         boxes.append([x1, y1, x2, y2])
         labels.append(label)
+        iscrowds.append(int(iscrowd))
 
-    if boxes:
-        return np.asarray(boxes, dtype=np.float32), np.asarray(labels, dtype=np.int64)
-    return np.zeros((0, 4), dtype=np.float32), np.zeros((0,), dtype=np.int64)
+    return ImageAnnotations(
+        np.asarray(boxes, dtype=np.float32).reshape(-1, 4),
+        np.asarray(labels, dtype=np.int64),
+        np.asarray(iscrowds, dtype=np.int64),
+    )
 
 
 @dataclass(frozen=True)
@@ -132,22 +155,20 @@ class COCOIndex:
     Attributes:
         image_paths: Path to each image file.
         image_sizes: Per-image original size as `(width, height)`.
-        boxes: Per-image ``(N, 4)`` float32 `(x1, y1, x2, y2)` boxes in original-image pixels.
-        labels: Per-image ``(N,)`` int64 class labels.
+        annotations: Per-image annotations, including the crowd annotations.
 
     """
 
     image_paths: list[Path]
     image_sizes: list[tuple[int, int]]
-    boxes: list[np.ndarray]
-    labels: list[np.ndarray]
+    annotations: list[ImageAnnotations]
 
     def __len__(self) -> int:
         """Return the number of images in the split."""
         return len(self.image_paths)
 
 
-def read_coco_index(image_dir: Path, ann_file: Path, include_crowd: bool) -> COCOIndex:
+def read_coco_index(image_dir: Path, ann_file: Path) -> COCOIndex:
     """Reads a COCO annotation file into a compact index of paths, boxes, and labels.
 
     Category IDs are remapped to contiguous zero-based labels ordered by category ID, and images are ordered by image
@@ -156,7 +177,6 @@ def read_coco_index(image_dir: Path, ann_file: Path, include_crowd: bool) -> COC
     Args:
         image_dir: Directory containing the image files.
         ann_file: Path to the COCO annotation JSON file.
-        include_crowd: Whether to keep annotations flagged as crowd.
 
     Returns:
         A :class:`COCOIndex` describing the split.
@@ -170,27 +190,27 @@ def read_coco_index(image_dir: Path, ann_file: Path, include_crowd: bool) -> COC
     for annotation in content["annotations"]:
         annotations_by_image[annotation["image_id"]].append(annotation)
 
-    image_paths: list[Path] = []
-    image_sizes: list[tuple[int, int]] = []
-    boxes: list[np.ndarray] = []
-    labels: list[np.ndarray] = []
-    for image in sorted(content["images"], key=lambda item: item["id"]):
-        image_boxes, image_labels = convert_annotations(
-            annotations_by_image.get(image["id"], []),
-            width=image["width"],
-            height=image["height"],
-            category_id_to_label=category_id_to_label,
-            include_crowd=include_crowd,
-        )
-        image_paths.append(image_dir / image["file_name"])
-        image_sizes.append((int(image["width"]), int(image["height"])))
-        boxes.append(image_boxes)
-        labels.append(image_labels)
-    return COCOIndex(image_paths, image_sizes, boxes, labels)
+    images = sorted(content["images"], key=lambda item: item["id"])
+    return COCOIndex(
+        image_paths=[image_dir / image["file_name"] for image in images],
+        image_sizes=[(int(image["width"]), int(image["height"])) for image in images],
+        annotations=[
+            convert_annotations(
+                annotations_by_image.get(image["id"], []),
+                width=image["width"],
+                height=image["height"],
+                category_id_to_label=category_id_to_label,
+            )
+            for image in images
+        ],
+    )
 
 
 class COCODetectionDataset(Dataset):
     """COCO detection dataset that decodes with OpenCV and augments with the NumPy pipeline.
+
+    Crowd annotations are not used as training targets. Evaluation samples include them with ``iscrowd`` flags, so
+    that COCO mAP ignores the detections that match a crowd region.
 
     Each worker keeps a bounded cache of decoded, aspect-fit-resized samples. The cache also serves as the pool of
     recent images that the mosaic augmentation draws its extra tiles from. Because transforms never mutate the image
@@ -201,7 +221,6 @@ class COCODetectionDataset(Dataset):
         ann_file: Path to the COCO annotation JSON file.
         image_size: Output image size as `(width, height)`.
         training: Whether to apply the training augmentation pipeline instead of the evaluation pipeline.
-        include_crowd: Whether to keep annotations flagged as crowd.
         translate: Maximum affine translation as a fraction of the output size.
         scale: Maximum affine scale variation around one.
         mixup: Probability of applying MixUp to a training sample.
@@ -217,7 +236,6 @@ class COCODetectionDataset(Dataset):
         ann_file: Path,
         image_size: tuple[int, int],
         training: bool,
-        include_crowd: bool = False,
         translate: float = 0.1,
         scale: float = 0.5,
         mixup: float = 0.0,
@@ -234,12 +252,14 @@ class COCODetectionDataset(Dataset):
         if cache_size < 0:
             raise ValueError("cache_size must be non-negative.")
 
-        index = read_coco_index(Path(image_dir), Path(ann_file), include_crowd)
+        index = read_coco_index(Path(image_dir), Path(ann_file))
         self.image_paths = index.image_paths
         self.image_sizes = index.image_sizes
-        self._boxes = index.boxes
-        self._labels = index.labels
+        self._annotations = (
+            [annotations.without_crowd() for annotations in index.annotations] if training else index.annotations
+        )
         self.image_size = image_size
+        self.training: bool = training
         self.cache_size = min(cache_size, len(index))
         self._mosaic_enabled = torch.tensor(True).share_memory_()
         self._cache: list[Sample | None] = [None] * len(index)
@@ -264,7 +284,10 @@ class COCODetectionDataset(Dataset):
             A tuple ``(image, target)`` where ``target`` holds ``boxes`` and ``labels`` tensors.
 
         """
-        return to_tensor_sample(self._augmentation(index, self))
+        image, target = to_tensor_sample(self._augmentation(index, self))
+        if not self.training:
+            target["iscrowd"] = torch.from_numpy(self._annotations[index].iscrowds.copy())
+        return image, target
 
     @property
     def mosaic_enabled(self) -> bool:
@@ -317,8 +340,9 @@ class COCODetectionDataset(Dataset):
             raise FileNotFoundError(f"Image not found: {image_path}")
         image = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
-        image, boxes = self._fit_within_output(image, self._boxes[index])
-        sample = Sample(image, boxes, self._labels[index])
+        annotations = self._annotations[index]
+        image, boxes = self._fit_within_output(image, annotations.boxes)
+        sample = Sample(image, boxes, annotations.labels)
         if self.cache_size:
             self._cache_sample(index, sample)
         return copy_sample(sample)
@@ -337,11 +361,14 @@ class COCODetectionDataset(Dataset):
         input_height, input_width = image.shape[:2]
         output_width, output_height = self.image_size
         scale = min(output_height / input_height, output_width / input_width)
-        target_width = min(round(input_width * scale), output_width)
-        target_height = min(round(input_height * scale), output_height)
+        target_width = max(1, int(input_width * scale))
+        target_height = max(1, int(input_height * scale))
         if (target_height, target_width) == (input_height, input_width):
             return image, boxes.astype(np.float32, copy=False)
-        image = cv2.resize(image, (target_width, target_height), interpolation=cv2.INTER_LINEAR)
+        interpolation = cv2.INTER_LINEAR
+        if not self.training and scale < 1.0:
+            interpolation = cv2.INTER_AREA
+        image = cv2.resize(image, (target_width, target_height), interpolation=interpolation)
         scaled = boxes * np.array([target_width / input_width, target_height / input_height] * 2, dtype=np.float32)
         return image, scaled.astype(np.float32, copy=False)
 
@@ -370,7 +397,6 @@ class COCODetectionDataModule(LightningDataModule):
         pin_memory: Whether DataLoaders pin host memory.
         persistent_workers: Whether workers persist between epochs.
         prefetch_factor: Number of batches prefetched per worker.
-        include_crowd: Whether to keep annotations flagged as crowd.
         translate: Maximum affine translation as a fraction of the output size.
         scale: Maximum affine scale variation around one.
         mixup: Probability of applying MixUp to a training sample.
@@ -395,7 +421,6 @@ class COCODetectionDataModule(LightningDataModule):
         pin_memory: bool = True,
         persistent_workers: bool = True,
         prefetch_factor: int = 2,
-        include_crowd: bool = False,
         translate: float = 0.1,
         scale: float = 0.5,
         mixup: float = 0.0,
@@ -476,7 +501,6 @@ class COCODetectionDataModule(LightningDataModule):
                 ann_file=ann_file,
                 image_size=self.hparams["image_size"],
                 training=True,
-                include_crowd=self.hparams["include_crowd"],
                 translate=self.hparams["translate"],
                 scale=self.hparams["scale"],
                 mixup=self.hparams["mixup"],
@@ -489,10 +513,9 @@ class COCODetectionDataModule(LightningDataModule):
             ann_file=ann_file,
             image_size=self.hparams["image_size"],
             training=False,
-            include_crowd=self.hparams["include_crowd"],
         )
 
-    def _build_dataloader(self, dataset: Dataset, shuffle: bool) -> DataLoader[BATCH]:
+    def _build_dataloader(self, dataset: Dataset, shuffle: bool) -> DataLoader[Batch]:
         """Builds a DataLoader with the shared worker, memory, and collation settings.
 
         Args:
@@ -517,7 +540,7 @@ class COCODetectionDataModule(LightningDataModule):
             collate_fn=collate_packed_batch,
         )
 
-    def train_dataloader(self) -> DataLoader[BATCH]:
+    def train_dataloader(self) -> DataLoader[Batch]:
         """Builds the training DataLoader.
 
         Returns:
@@ -528,7 +551,7 @@ class COCODetectionDataModule(LightningDataModule):
             raise RuntimeError("Call setup('fit') before requesting the training dataloader.")
         return self._build_dataloader(self.train_dataset, shuffle=True)
 
-    def val_dataloader(self) -> DataLoader[BATCH]:
+    def val_dataloader(self) -> DataLoader[Batch]:
         """Builds the validation DataLoader.
 
         Returns:
@@ -539,7 +562,7 @@ class COCODetectionDataModule(LightningDataModule):
             raise RuntimeError("Call setup('fit' or 'validate') before requesting the validation dataloader.")
         return self._build_dataloader(self.val_dataset, shuffle=False)
 
-    def test_dataloader(self) -> DataLoader[BATCH]:
+    def test_dataloader(self) -> DataLoader[Batch]:
         """Builds the test DataLoader.
 
         Returns:

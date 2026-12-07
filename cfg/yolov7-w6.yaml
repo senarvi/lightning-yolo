@@ -5,7 +5,7 @@ trainer:
   accumulate_grad_batches: 4
   gradient_clip_val: 10.0
   gradient_clip_algorithm: norm
-  max_epochs: 500
+  max_epochs: 300
   default_root_dir: runs/yolov7-w6
   logger:
     class_path: lightning.pytorch.loggers.CSVLogger
@@ -34,9 +34,11 @@ trainer:
 model:
   architecture: yolov7-w6
   num_classes: 80
-  lr: 0.1
+  xy_scale: 2.0
+  shape_transform: square_sigmoid
+  lr: 0.01
   momentum: 0.9
-  weight_decay: 0.0001
+  weight_decay: 0.0005
   warmup_epochs: 3.0
   final_lr_multiplier: 0.01
   confidence_threshold: 0.001
@@ -44,10 +46,16 @@ model:
   detections_per_image: 300
   matching:
     algorithm: simota
+    spatial_range: 2.0
+    size_range: 4.0
+    dynamic_k_topk: 20
+    ignore_bg_threshold: 1.0
   loss:
+    overlap_func: ciou
+    predict_overlap: 1.0
     overlap_multiplier: 5.0
-    confidence_multiplier: 1.0
-    class_multiplier: 1.0
+    confidence_multiplier: 0.6
+    class_multiplier: 0.7
 data:
   data_dir: data
   image_size: [640, 640]

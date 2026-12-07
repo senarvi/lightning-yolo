@@ -9,9 +9,9 @@ class MatchingResult(ABC):
     """Assignment of predictions to targets for one training batch.
 
     Two concrete layouts implement this interface, so the loss can be computed in the form that suits each matcher.
-    ``DenseMatchingResult`` keeps fixed-shape ``[B, N]`` tensors, which lets the task-aligned matcher compute the loss
-    with masking and avoid host synchronization. ``SparseMatchingResult`` keeps only the matched predictions per image,
-    which lets the hard-assignment matchers compute the loss over their few foreground anchors instead of every anchor.
+    ``DenseMatchingResult`` keeps fixed-shape ``[B, N]`` tensors, which lets batched matchers compute the loss with
+    masking and avoid host synchronization. ``SparseMatchingResult`` keeps only the matched predictions per image,
+    which lets per-image hard-assignment matchers compute the loss over their few foreground anchors.
 
     """
 
@@ -23,7 +23,7 @@ class MatchingResult(ABC):
 
 @dataclass(frozen=True)
 class DenseMatchingResult(MatchingResult):
-    """Fixed-shape batched assignments produced by the task-aligned matcher.
+    """Fixed-shape batched assignments produced by dense matchers.
 
     Args:
         foreground: Boolean ``[B, N]`` mask selecting predictions assigned to targets.

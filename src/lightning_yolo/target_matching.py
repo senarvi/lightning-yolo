@@ -1,20 +1,23 @@
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Sequence
 
 import torch
 from torch import Tensor
-from torchvision.ops import box_convert, complete_box_iou
+from torch.nn.functional import softplus
+from torchvision.ops import box_convert
 
-from .batching import split_targets
-from .loss import YOLOLoss
-from .matching_result import DenseMatchingResult, ImageMatch, MatchingResult, SparseMatchingResult
-from .types import PREDICTIONS, PRIOR_SHAPES, PackedTargetDict, PredictionDict, TargetDict
-from .utils import aligned_iou, box_size_ratio, grid_centers, iou_below, is_inside_box
-
-# A matching function takes batched predictions and targets, image size, and a boolean indicating whether the
-# probabilities are normalized, and returns the assignment of predictions to targets for the whole batch.
-MatchingFn = Callable[[PREDICTIONS, PackedTargetDict, Tensor, bool], MatchingResult]
+from .batching import pad_targets, split_targets
+from .matching_result import DenseMatchingResult, ImageMatch, SparseMatchingResult
+from .types import (
+    AnchorPredictions,
+    GridPredictions,
+    OverlapFunc,
+    PackedTargetDict,
+    PredictionDict,
+    PriorShapes,
+    TargetDict,
+)
+from .utils import aligned_iou, box_overlap, box_size_ratio, class_scores_of_targets, iou_below, is_inside_box
 
 
 class ShapeMatching(ABC):
@@ -31,22 +34,55 @@ class ShapeMatching(ABC):
     It is used as the confidence loss normalizer.
 
     Args:
-        ignore_bg_threshold: If a predictor is not responsible for predicting any target, but the prior shape has IoU
-            with some target greater than this threshold, the predictor will not be taken into account when calculating
-            the confidence loss.
+        prior_shapes: Prior box dimensions for all detection layers.
+        prior_shape_idxs: Indices of the prior shapes used by this layer.
+        ignore_bg_threshold: An unmatched prediction whose box has IoU greater than this threshold with any target is
+            ignored when calculating the confidence loss.
 
     """
 
-    def __init__(self, ignore_bg_threshold: float = 0.7) -> None:
+    def __init__(
+        self, prior_shapes: PriorShapes, prior_shape_idxs: Sequence[int], ignore_bg_threshold: float = 0.7
+    ) -> None:
+        self._prior_shapes = tuple(prior_shapes)
+        self._level_prior_shapes = tuple(prior_shapes[idx] for idx in prior_shape_idxs)
+        self._prior_shape_map = tuple(
+            prior_shape_idxs.index(idx) if idx in prior_shape_idxs else -1 for idx in range(len(prior_shapes))
+        )
         self.ignore_bg_threshold = ignore_bg_threshold
+        self._prior_shape_tensor_cache: dict[tuple[torch.dtype, torch.device], tuple[Tensor, Tensor, Tensor]] = {}
+
+    def _prior_shape_tensors(self, dtype: torch.dtype, device: torch.device) -> tuple[Tensor, Tensor, Tensor]:
+        """Returns the global and per-level prior shapes and their index map on a device.
+
+        The tensors are cached per data type and device to avoid host-to-device transfers on each training step.
+
+        Args:
+            dtype: Data type of the prior shapes.
+            device: Device on which to create the tensors.
+
+        Returns:
+            All prior shapes, the shapes used by this level, and the global-to-level prior-shape index map.
+
+        """
+        key = (dtype, device)
+        if key not in self._prior_shape_tensor_cache:
+            # Tensors created under inference mode cannot be used in autograd. If validation calls this first, the
+            # cached tensors would break the following training steps.
+            with torch.inference_mode(False):
+                self._prior_shape_tensor_cache[key] = (
+                    torch.tensor(self._prior_shapes, dtype=dtype, device=device),
+                    torch.tensor(self._level_prior_shapes, dtype=dtype, device=device),
+                    torch.tensor(self._prior_shape_map, dtype=torch.int64, device=device),
+                )
+        return self._prior_shape_tensor_cache[key]
 
     def __call__(
         self,
-        preds: PREDICTIONS,
+        preds: GridPredictions,
         targets: PackedTargetDict,
         image_size: Tensor,
-        input_is_normalized: bool = False,  # noqa: ARG002
-    ) -> MatchingResult:
+    ) -> SparseMatchingResult:
         """For each target, selects predictions from the same grid cell, where the center of the target box is.
 
         Typically there are three predictions per grid cell. Subclasses implement ``match()``, which selects the
@@ -56,9 +92,6 @@ class ShapeMatching(ABC):
             preds: Predictions for each image.
             targets: Training targets for each image.
             image_size: Input image width and height.
-            input_is_normalized: The predicted confidences and class probabilities have been normalized by logistic
-                activation. This is used by the Darknet configurations of Scaled-YOLOv4.
-
         Returns:
             Per-image foreground assignments for the whole batch.
 
@@ -71,7 +104,19 @@ class ShapeMatching(ABC):
         return SparseMatchingResult(images)
 
     def _match_image(self, preds: PredictionDict, targets: TargetDict, image_size: Tensor) -> ImageMatch:
-        height, width, boxes_per_cell = preds["boxes"].shape[:3]
+        """Selects the predictions of one image, from the grid cells where the target centers are.
+
+        Args:
+            preds: Predictions of one image, shaped by grid cell and anchor, e.g. boxes shaped
+                ``[height, width, anchors_per_cell, 4]``.
+            targets: Training targets of the image.
+            image_size: Input image width and height.
+
+        Returns:
+            Sparse assignments for the image, with the anchors indexed in the flattened grid order.
+
+        """
+        height, width, anchors_per_cell = preds["boxes"].shape[:3]
         # This multiplier scales image coordinates to feature map coordinates.
         grid_size = torch.tensor([width, height], device=preds["boxes"].device)
         image_to_grid = torch.true_divide(grid_size, image_size)
@@ -83,36 +128,36 @@ class ShapeMatching(ABC):
         cell_i = grid_xy[:, 0].to(torch.int64).clamp(0, width - 1)
         cell_j = grid_xy[:, 1].to(torch.int64).clamp(0, height - 1)
 
-        target_selector, anchor_selector = self.match(xywh[:, 2:])
-        cell_i = cell_i[target_selector]
-        cell_j = cell_j[target_selector]
+        target_idxs, prior_idxs = self.match(xywh[:, 2:])
+        cell_i = cell_i[target_idxs]
+        cell_j = cell_j[target_idxs]
 
         # Background mask is used to select anchors that are not responsible for predicting any object, for
         # calculating the part of the confidence loss with zero as the target confidence. It is set to False, if a
         # predicted box overlaps any target significantly, or if a prediction is matched to a target.
         background_mask = iou_below(preds["boxes"], targets["boxes"], self.ignore_bg_threshold)
-        background_mask[cell_j, cell_i, anchor_selector] = False
+        background_mask[cell_j, cell_i, prior_idxs] = False
 
         # Flatten the grid selectors into anchor indices, ordered to match the selected targets.
-        foreground = (cell_j * width + cell_i) * boxes_per_cell + anchor_selector
+        foreground = (cell_j * width + cell_i) * anchors_per_cell + prior_idxs
 
         return ImageMatch(
             foreground=foreground,
             background=background_mask.reshape(-1),
-            target_boxes=targets["boxes"][target_selector],
-            target_labels=targets["labels"][target_selector],
+            target_boxes=targets["boxes"][target_idxs],
+            target_labels=targets["labels"][target_idxs],
         )
 
     @abstractmethod
-    def match(self, wh: Tensor) -> tuple[Tensor, Tensor] | Tensor:
-        """Selects anchors for each target based on the predicted shapes. The subclasses implement this method.
+    def match(self, target_shapes: Tensor) -> tuple[Tensor, Tensor]:
+        """Selects prior shapes for each target.
 
         Args:
-            wh: A matrix of predicted width and height values.
+            target_shapes: Target widths and heights shaped ``[num_targets, 2]``.
 
         Returns:
-            matched_targets, matched_anchors: Two vectors or a `2xN` matrix. The first vector is used to select the
-            targets that this layer matched and the second one lists the matching anchors within the grid cell.
+            Indices of matched targets and the corresponding prior-shape indices within this detection layer, both
+            shaped ``[num_matches]``.
 
         """
         pass
@@ -128,34 +173,26 @@ class HighestIoUMatching(ShapeMatching):
             network input resolution.
         prior_shape_idxs: List of indices to ``prior_shapes`` that is used to select the (usually 3) prior shapes that
             this layer uses.
-        ignore_bg_threshold: If a predictor is not responsible for predicting any target, but the prior shape has IoU
-            with some target greater than this threshold, the predictor will not be taken into account when calculating
-            the confidence loss.
+        ignore_bg_threshold: An unmatched prediction whose box has IoU greater than this threshold with any target is
+            ignored when calculating the confidence loss.
 
     """
 
-    def __init__(
-        self, prior_shapes: PRIOR_SHAPES, prior_shape_idxs: Sequence[int], ignore_bg_threshold: float = 0.7
-    ) -> None:
-        super().__init__(ignore_bg_threshold)
-        self.prior_shapes = prior_shapes
-        # anchor_map maps each global anchor index to an anchor in this layer, or to -1 if the anchor belongs to a
-        # different layer.
-        # This layer ignores the target if all the selected anchors are in another layer.
-        self.anchor_map = [
-            prior_shape_idxs.index(idx) if idx in prior_shape_idxs else -1 for idx in range(len(prior_shapes))
-        ]
+    def match(self, target_shapes: Tensor) -> tuple[Tensor, Tensor]:
+        """Selects the best prior shape for each target when it belongs to this layer.
 
-    def match(self, wh: Tensor) -> tuple[Tensor, Tensor] | Tensor:
-        prior_wh = torch.tensor(self.prior_shapes, dtype=wh.dtype, device=wh.device)
-        anchor_map = torch.tensor(self.anchor_map, dtype=torch.int64, device=wh.device)
+        Args:
+            target_shapes: Target widths and heights shaped ``[num_targets, 2]``.
 
-        ious = aligned_iou(wh, prior_wh)
-        highest_iou_anchors = ious.max(1).indices
-        highest_iou_anchors = anchor_map[highest_iou_anchors]
-        matched_targets = highest_iou_anchors >= 0
-        matched_anchors = highest_iou_anchors[matched_targets]
-        return matched_targets, matched_anchors
+        Returns:
+            Indices of matched targets and their prior shapes within this layer.
+
+        """
+        prior_shapes, _, prior_shape_map = self._prior_shape_tensors(target_shapes.dtype, target_shapes.device)
+        ious = aligned_iou(target_shapes, prior_shapes)
+        best_prior_idxs = prior_shape_map[ious.max(1).indices]
+        target_idxs = (best_prior_idxs >= 0).nonzero(as_tuple=True)[0]
+        return target_idxs, best_prior_idxs[target_idxs]
 
 
 class IoUThresholdMatching(ShapeMatching):
@@ -167,36 +204,42 @@ class IoUThresholdMatching(ShapeMatching):
         prior_shape_idxs: List of indices to ``prior_shapes`` that is used to select the (usually 3) prior shapes that
             this layer uses.
         threshold: IoU threshold for matching.
-        ignore_bg_threshold: If a predictor is not responsible for predicting any target, but the corresponding anchor
-            has IoU with some target greater than this threshold, the predictor will not be taken into account when
-            calculating the confidence loss.
+        ignore_bg_threshold: An unmatched prediction whose box has IoU greater than this threshold with any target is
+            ignored when calculating the confidence loss.
 
     """
 
     def __init__(
         self,
-        prior_shapes: PRIOR_SHAPES,
+        prior_shapes: PriorShapes,
         prior_shape_idxs: Sequence[int],
         threshold: float,
         ignore_bg_threshold: float = 0.7,
     ) -> None:
-        super().__init__(ignore_bg_threshold)
-        self.prior_shapes = [prior_shapes[idx] for idx in prior_shape_idxs]
+        super().__init__(prior_shapes, prior_shape_idxs, ignore_bg_threshold)
         self.threshold = threshold
 
-    def match(self, wh: Tensor) -> tuple[Tensor, Tensor] | Tensor:
-        prior_wh = torch.tensor(self.prior_shapes, dtype=wh.dtype, device=wh.device)
+    def match(self, target_shapes: Tensor) -> tuple[Tensor, Tensor]:
+        """Selects prior shapes whose IoU with a target exceeds the threshold.
 
-        ious = aligned_iou(wh, prior_wh)
-        above_threshold = (ious > self.threshold).nonzero()
-        return above_threshold.T
+        Args:
+            target_shapes: Target widths and heights shaped ``[num_targets, 2]``.
+
+        Returns:
+            Indices of matched targets and their prior shapes within this layer.
+
+        """
+        _, prior_shapes, _ = self._prior_shape_tensors(target_shapes.dtype, target_shapes.device)
+        ious = aligned_iou(target_shapes, prior_shapes)
+        target_idxs, prior_idxs = (ious > self.threshold).nonzero(as_tuple=True)
+        return target_idxs, prior_idxs
 
 
 class SizeRatioMatching(ShapeMatching):
     """For each target, select those prior shapes, whose width and height relative to the target is below given ratio.
 
-    The rule, originally used by Ultralytics YOLOv5, compares target dimensions with anchor dimensions and assigns
-    anchors whose largest width/height ratio is below the configured threshold.
+    The rule, originally used by Ultralytics YOLOv5, compares target dimensions with prior-shape dimensions and assigns
+    anchors when every width and height ratio in either direction is below the configured threshold.
 
     Args:
         prior_shapes: A list of all the prior box dimensions. The list should contain (width, height) tuples in the
@@ -204,408 +247,338 @@ class SizeRatioMatching(ShapeMatching):
         prior_shape_idxs: List of indices to ``prior_shapes`` that is used to select the (usually 3) prior shapes that
             this layer uses.
         threshold: Size ratio threshold for matching.
-        ignore_bg_threshold: If a predictor is not responsible for predicting any target, but the corresponding anchor
-            has IoU with some target greater than this threshold, the predictor will not be taken into account when
-            calculating the confidence loss.
+        ignore_bg_threshold: An unmatched prediction whose box has IoU greater than this threshold with any target is
+            ignored when calculating the confidence loss.
 
     """
 
     def __init__(
         self,
-        prior_shapes: PRIOR_SHAPES,
+        prior_shapes: PriorShapes,
         prior_shape_idxs: Sequence[int],
         threshold: float,
         ignore_bg_threshold: float = 0.7,
     ) -> None:
-        super().__init__(ignore_bg_threshold)
-        self.prior_shapes = [prior_shapes[idx] for idx in prior_shape_idxs]
+        super().__init__(prior_shapes, prior_shape_idxs, ignore_bg_threshold)
         self.threshold = threshold
 
-    def match(self, wh: Tensor) -> tuple[Tensor, Tensor] | Tensor:
-        prior_wh = torch.tensor(self.prior_shapes, dtype=wh.dtype, device=wh.device)
-        return (box_size_ratio(wh, prior_wh) < self.threshold).nonzero().T
+    def match(self, target_shapes: Tensor) -> tuple[Tensor, Tensor]:
+        """Selects prior shapes whose size ratio with a target is below the threshold.
+
+        Args:
+            target_shapes: Target widths and heights shaped ``[num_targets, 2]``.
+
+        Returns:
+            Indices of matched targets and their prior shapes within this layer.
+
+        """
+        _, prior_shapes, _ = self._prior_shape_tensors(target_shapes.dtype, target_shapes.device)
+        target_idxs, prior_idxs = (box_size_ratio(target_shapes[:, None], prior_shapes[None]) < self.threshold).nonzero(
+            as_tuple=True
+        )
+        return target_idxs, prior_idxs
 
 
-def _sim_ota_match(costs: Tensor, ious: Tensor) -> tuple[Tensor, Tensor]:
+def _sim_ota_costs(preds: PredictionDict, targets: TargetDict) -> tuple[Tensor, Tensor]:
+    """Calculates the SimOTA assignment costs.
+
+    For each class `c`, let `s_c = sqrt(sigmoid(confidence_logit) * sigmoid(class_logit_c))` and let `y_c` be the target
+    value (one-hot for an index label). The cost of a pair is
+    `sum_c[-y_c * log(s_c) - (1 - y_c) * log(1 - s_c)] - 3 * log(IoU + 1e-8)`.
+
+    Args:
+        preds: Boxes, confidence logits, and class logits shaped ``[batch_size, N, 4]``, ``[batch_size, N]``, and
+            ``[batch_size, N, classes]``.
+        targets: Target boxes shaped ``[batch_size, M, 4]`` and class labels shaped ``[batch_size, M]`` (or class-target
+            vectors shaped ``[batch_size, M, classes]``).
+
+    Returns:
+        Assignment costs and IoUs, each shaped ``[batch_size, N, M]``.
+
+    """
+    # Matching is discrete, so keep its costs in float32; float16 rounding can change assignment decisions.
+    with torch.autocast(device_type=preds["boxes"].device.type, enabled=False):
+        ious = box_overlap(preds["boxes"].unsqueeze(-2), targets["boxes"].unsqueeze(-3), "iou")
+        confidences = preds["confidences"].float().sigmoid().unsqueeze(-1)
+        scores = (confidences * preds["class_logits"].float().sigmoid()).sqrt()
+        # With z = logit(s), BCE(s, y) = softplus(z) - y * z. Sum the first term once per prediction and subtract the
+        # target-weighted logits, avoiding a [batch_size, N, M, classes] tensor. The logit is infinite at score 0 or 1,
+        # so the scores are clamped.
+        score_logits = torch.logit(scores, eps=1e-7)
+        class_costs = softplus(score_logits).sum(-1, keepdim=True) - class_scores_of_targets(
+            score_logits, targets["labels"]
+        )
+        # A zero IoU would make the logarithmic box cost undefined.
+        costs = class_costs - 3.0 * torch.log(ious + 1e-8)
+    return costs, ious
+
+
+def _sim_ota_match(costs: Tensor, ious: Tensor, dynamic_k_topk: int) -> tuple[Tensor, Tensor]:
     """Implements the SimOTA matching rule.
 
     The number of units supplied by each supplier (training target) needs to be decided in the Optimal Transport
-    problem. "Dynamic k Estimation" uses the sum of the top 10 IoU values (casted to int) between the target and the
-    predicted boxes.
+    problem. "Dynamic k Estimation" uses the sum of the ``dynamic_k_topk`` highest IoUs (cast to int) between the target
+    and predicted boxes.
+
+    Prediction-target pairs that must not be matched (for example predictions that are not candidates for any target
+    and padding targets) are marked by an infinite cost.
 
     Args:
-        costs: A ``[predictions, targets]`` matrix of losses.
-        ious: A ``[predictions, targets]`` matrix of IoUs.
+        costs: A ``[batch_size, N, max_targets]`` tensor of assignment costs.
+        ious: A ``[batch_size, N, max_targets]`` tensor of IoUs between the predicted and target boxes.
+        dynamic_k_topk: Number of highest IoUs that are summed to estimate k for each target.
 
     Returns:
-        A mask of matched predictions and the target index selected for each matched prediction.
+        A ``[batch_size, N]`` mask of matched predictions and a ``[batch_size, N]`` tensor that contains the index of
+        the target selected for each prediction. The target index is meaningful only for matched predictions.
 
     """
-    num_preds, _num_targets = ious.shape
-    matching_matrix = torch.zeros_like(costs, dtype=torch.bool)
+    num_preds = costs.shape[1]
+    max_k = min(dynamic_k_topk, num_preds)
+    allowed = costs.isfinite()
 
-    if ious.numel() > 0:
-        # For each target, k is the sum of the 10 highest IoUs.
-        top10_iou = torch.topk(ious, min(10, num_preds), dim=0).values.sum(0)
-        ks = torch.clip(top10_iou.int(), min=1)
+    # For each target, k is the sum of the highest IoUs. If there are fewer than ``dynamic_k_topk`` allowed predictions,
+    # the IoUs of the other predictions are replaced by zeros.
+    top_ious = ious.masked_fill(~allowed, -torch.inf).topk(max_k, dim=1).values
+    ks = top_ious.nan_to_num(neginf=0.0).sum(1).int().clip(min=1, max=max_k)
+    ks = torch.where(allowed.any(1), ks, 0)
 
-        # For each target, select k predictions with the lowest cost.
-        sorted_preds = torch.argsort(costs, dim=0)
-        selected_ranks = torch.arange(num_preds, device=costs.device).unsqueeze(1) < ks.unsqueeze(0)
-        matching_matrix.scatter_(0, sorted_preds, selected_ranks)
+    # For each target, select k predictions with the lowest cost.
+    best_preds = costs.topk(max_k, dim=1, largest=False).indices
+    selected_ranks = torch.arange(max_k, device=costs.device)[None, :, None] < ks[:, None, :]
+    matching_matrix = torch.zeros_like(costs, dtype=torch.bool).scatter_(1, best_preds, selected_ranks)
 
-        # If there's more than one match for some prediction, match it with the best target. Now we consider all
-        # targets, regardless of whether they were originally matched with the prediction or not.
-        more_than_one_match = matching_matrix.sum(1) > 1
-        best_targets = costs[more_than_one_match, :].argmin(1)
-        matching_matrix[more_than_one_match, :] = False
-        matching_matrix[more_than_one_match, best_targets] = True
-
-    # For each matched prediction, select the index of the assigned target.
-    pred_mask = matching_matrix.sum(1) > 0
-    target_selector = (
-        matching_matrix[pred_mask, :].int().argmax(1)
-        if matching_matrix.shape[1] > 0
-        else torch.empty(0, dtype=torch.int64, device=costs.device)
-    )
-    return pred_mask, target_selector
+    # If there's more than one match for some prediction, match it with the best target. Now we consider all targets,
+    # regardless of whether they were originally matched with the prediction or not.
+    num_matches = matching_matrix.sum(2)
+    foreground = num_matches > 0
+    target_idxs = torch.where(num_matches > 1, costs.argmin(2), matching_matrix.int().argmax(2))
+    return foreground, target_idxs
 
 
 def _tal_match(
-    align_metric: Tensor, ious: Tensor, inside_selector: Tensor, target_mask: Tensor, topk: int, eps: float = 1e-9
+    align_metric: Tensor, overlaps: Tensor, inside_selector: Tensor, target_mask: Tensor, topk: int, eps: float = 1e-9
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Implements the TAL matching rule.
 
     For each target, this method considers only anchors whose center point is inside the target box, ranks them using
     the TAL alignment score, and marks the ``topk`` highest-scoring anchors as matched. If an anchor is selected by
-    more than one target, it is assigned to the selecting target with the highest IoU.
+    more than one target, it is assigned to the selecting target with the highest overlap.
 
     Args:
         align_metric: ``[batch_size, N, max_targets]`` alignment scores.
-        ious: ``[batch_size, N, max_targets]`` IoU values.
-        inside_selector: ``[batch_size, N, max_targets]`` bool — True when an anchor centre is inside the target box.
+        overlaps: ``[batch_size, N, max_targets]`` overlap values.
+        inside_selector: ``[batch_size, N, max_targets]`` bool — True when an anchor center is inside the target box.
         target_mask: ``[batch_size, max_targets]`` bool — True for real targets, False for padding.
         topk: Maximum number of anchors to select per target.
+        eps: Small constant added to the denominator when normalizing the alignment weights.
 
     Returns:
-        pred_mask ``[batch_size, N]``, target_selector ``[batch_size, N]`` (meaningful only where pred_mask is True),
-        and assignment_weights ``[batch_size, N]`` used for loss normalisation.
+        foreground ``[batch_size, N]``, target_idxs ``[batch_size, N]`` (meaningful only where foreground is True),
+        and assignment_weights ``[batch_size, N]`` used for loss normalization.
 
     """
-    batch_size, num_preds, max_targets = align_metric.shape
+    num_preds = align_metric.shape[1]
 
-    # Keep masked alignment metrics at zero, then filter the selected top-k indices below.
-    masked_metric = align_metric.clone()
-    masked_metric[~inside_selector] = 0.0
-    masked_metric[~target_mask[:, None, :].expand(batch_size, num_preds, max_targets)] = 0.0
+    # Only the anchors that are inside a real (not padding) target box are candidates for the target. Keep the
+    # alignment metrics of the other anchors at zero, then filter the selected top-k indices below.
+    candidates = inside_selector & target_mask[:, None, :]
+    masked_metric = align_metric.masked_fill(~candidates, 0.0)
 
-    # For each target, select top-k anchors by the alignment metric among anchors that are inside the target box.
-    masked_t = masked_metric.permute(0, 2, 1)  # [batch_size, max_targets, N]
+    # For each target, select top-k anchors by the alignment metric among the candidates.
+    metrics_by_target = masked_metric.permute(0, 2, 1)  # [batch_size, max_targets, N]
     k = min(topk, num_preds)
-    _, topk_indices = torch.topk(masked_t, k=k, dim=2)  # [batch_size, max_targets, k]
+    _, topk_indices = torch.topk(metrics_by_target, k=k, dim=2)  # [batch_size, max_targets, k]
 
     # This gather is what makes zeroing (rather than setting to -1) the masked metrics above safe: top-k may pick
-    # outside/padded anchors when fewer than k anchors are inside a target (or the target is padding), so re-check
-    # ``inside_selector`` here and drop those selections before they enter the matching matrix.
-    valid = torch.gather(inside_selector.permute(0, 2, 1), 2, topk_indices)
+    # non-candidate anchors when a target has fewer than k candidates (or the target is padding), so re-check the
+    # candidates here and drop those selections before they enter the matching matrix.
+    selected_candidates = torch.gather(candidates.permute(0, 2, 1), 2, topk_indices)
 
     # Scatter topk selections back into the [batch_size, N, max_targets] matching matrix.
     # topk_indices: [batch_size, max_targets, k] → transpose to [batch_size, k, max_targets] for scatter on dim 1.
-    idx = topk_indices.permute(0, 2, 1)  # [batch_size, k, max_targets]
-    val = valid.permute(0, 2, 1)  # [batch_size, k, max_targets]
+    selected_idxs = topk_indices.permute(0, 2, 1)  # [batch_size, k, max_targets]
+    selected_candidates = selected_candidates.permute(0, 2, 1)  # [batch_size, k, max_targets]
     matching_matrix = torch.zeros_like(align_metric, dtype=torch.bool)
-    matching_matrix.scatter_(1, idx, val)
+    matching_matrix.scatter_(1, selected_idxs, selected_candidates)
 
-    # If there is more than one match for some prediction, keep only the best target based on IoU.
-    multiple = matching_matrix.sum(dim=2) > 1  # [batch_size, N]
-    best_targets = ious.masked_fill(~matching_matrix, -torch.inf).argmax(dim=2, keepdim=True)
+    # If there is more than one match for some prediction, keep only the best target based on overlap.
+    conflicting = matching_matrix.sum(dim=2) > 1  # [batch_size, N]
+    best_targets = overlaps.masked_fill(~matching_matrix, -torch.inf).argmax(dim=2, keepdim=True)
     best_matches = torch.zeros_like(matching_matrix).scatter_(2, best_targets, True)
-    matching_matrix = torch.where(multiple.unsqueeze(-1), best_matches, matching_matrix)
+    matching_matrix = torch.where(conflicting.unsqueeze(-1), best_matches, matching_matrix)
 
     # For those predictions that were matched, get the index of the target.
-    pred_mask = matching_matrix.any(dim=2)  # [batch_size, N]
-    target_selector = matching_matrix.int().argmax(dim=2)  # [batch_size, N]
+    foreground = matching_matrix.any(dim=2)  # [batch_size, N]
+    target_idxs = matching_matrix.int().argmax(dim=2)  # [batch_size, N]
 
     # Normalize each matched alignment score by the best matched alignment score for the same target, then scale it by
-    # that target's best matched IoU.
+    # that target's best matched overlap.
     matched_metric = align_metric * matching_matrix.float()
     best_align = matched_metric.amax(dim=1, keepdim=True)  # [batch_size, 1, max_targets]
-    best_iou = (ious * matching_matrix.float()).amax(dim=1, keepdim=True)  # [batch_size, 1, max_targets]
-    assignment_weights = (matched_metric * best_iou / (best_align + eps)).amax(dim=2)  # [batch_size, N]
+    best_overlap = (overlaps * matching_matrix.float()).amax(dim=1, keepdim=True)  # [batch_size, 1, max_targets]
+    assignment_weights = (matched_metric * best_overlap / (best_align + eps)).amax(dim=2)  # [batch_size, N]
 
-    return pred_mask, target_selector, assignment_weights
-
-
-def _probability_of_labels(pred_probs: Tensor, target_labels: Tensor) -> Tensor:
-    """Computes a ``[predictions, targets]`` matrix of probabilities predicted for the ground-truth labels.
-
-    The returned matrix is used as the class scores by TAL. For single-label targets, returns a matrix of the predicted
-    probabilities for the target class. For multi-label targets, each prediction/target pair uses the sum of the
-    predicted probabilities among the classes assigned to that target. TAL performs the top-k selection independently
-    per target, so this is equivalent to using the average predicted probability.
-
-    Args:
-        pred_probs: Predicted class probabilities in a matrix shaped ``[predictions, classes]``.
-        target_labels: Target labels either as a vector of class indices or a boolean mask shaped
-            ``[targets, num_classes]``.
-
-    Returns:
-        A ``[predictions, targets]`` matrix of probabilities.
-
-    """
-    num_classes = pred_probs.shape[-1]
-
-    if target_labels.ndim == 1:
-        if torch.is_floating_point(target_labels):
-            raise ValueError("Class-index targets must use an integer dtype.")
-
-        # The data may contain a different number of classes than what the model predicts. In case a label is
-        # greater than the number of predicted classes, it will be mapped to the last class.
-        last_class = torch.tensor(num_classes - 1, device=target_labels.device)
-        target_labels = torch.min(target_labels, last_class)
-        return pred_probs[:, target_labels]
-
-    if target_labels.ndim == 2:
-        if target_labels.dtype != torch.bool:
-            raise ValueError("Class-mask targets must use the bool dtype.")
-
-        if target_labels.shape[-1] != num_classes:
-            raise ValueError(
-                f"The number of classes in the data ({target_labels.shape[-1]}) doesn't match the number of classes "
-                f"predicted by the model ({num_classes})."
-            )
-
-        # For each prediction/target pair, take the predicted probability of every class that is assigned to the target.
-        class_mask = target_labels.unsqueeze(0)  # [1, targets, num_classes]
-        masked_probs = pred_probs.unsqueeze(1) * class_mask  # [predictions, targets, num_classes]
-        return masked_probs.sum(-1)
-
-    raise ValueError(f"Expected target labels to have shape [N] or [N, num_classes], got {list(target_labels.shape)}.")
+    return foreground, target_idxs, assignment_weights
 
 
 class SimOTAMatching:
     """Selects which anchors are used to predict each target using the SimOTA matching rule.
 
-    SimOTA was introduced by YOLOX. It does one global assignment per image over the pooled candidates of every feature
-    level, so dynamic-k selection ranks candidates across all levels jointly instead of one level at a time. A native
-    detection head decodes the per-level grid predictions and calls this matcher once; it returns a single batched
-    assignment whose foreground indices address the concatenated anchors of all levels in level order, and the head
-    computes the loss with one call over the pooled predictions.
+    SimOTA was introduced by YOLOX. It does one global assignment per image over the anchors of every feature level, so
+    dynamic-k selection ranks candidates across all levels jointly instead of one level at a time. A detection head
+    concatenates the predictions of all levels using :meth:`AnchorPredictions.cat` and calls this matcher once.
+
+    The candidates of a target are the anchors that are close to the target and whose prior shape is similar to the
+    target shape. With a head that doesn't use prior shapes, the candidates are selected by location only. YOLOv7 also
+    trains an auxiliary head, using a wider candidate area. :meth:`match_with_aux` creates the assignments for both
+    heads, calculating the assignment costs only once.
 
     The assignment weight sum is the number of anchors selected by dynamic-k matching after conflict resolution, with
     one unit per matched foreground anchor.
 
+    The matching cost is class BCE on the geometric mean of the confidence and the class probabilities, plus three
+    times the negative log IoU. Candidate anchors are restricted to the configured center region and prior-shape
+    filter, as in YOLOv7. Unlike YOLOX, this matcher does not add a geometry penalty to the cost for predictions
+    outside a target's center region.
+
     Args:
-        prior_shapes: A list of all the prior box dimensions. The list should contain (width, height) tuples in the
-            network input resolution.
-        prior_shape_idxs: For each feature level, the indices into ``prior_shapes`` that the level uses.
-        loss_func: A ``YOLOLoss`` object that can be used to calculate the pairwise costs.
-        spatial_range: For each target, restrict to the anchors that are within an `N × N` grid cell area centered at
-            the target, where `N` is the value of this parameter.
-        size_range: For each target, restrict to the anchors whose prior dimensions are not larger than the target
-            dimensions multiplied by this value and not smaller than the target dimensions divided by this value.
-        ignore_bg_threshold: If a predictor is not responsible for predicting any target, but the predicted box has IoU
-            with some target greater than this threshold, the predictor will not be taken into account when calculating
-            the confidence loss.
+        spatial_range: Candidates are restricted to anchors within an `N × N` grid cell area centered at the target,
+            where `N` is this value.
+        size_range: Candidates are restricted to anchors whose prior-shape dimensions are between `1/N` and `N` times
+            the target dimensions, where `N` is this value.
+        dynamic_k_topk: The number of anchors matched to a target is estimated by summing this many highest IoUs
+            between the target and the predictions.
+        ignore_bg_threshold: An unmatched prediction whose box has IoU greater than this threshold with any target is
+            ignored when calculating the confidence loss.
 
     """
 
     def __init__(
         self,
-        prior_shapes: PRIOR_SHAPES,
-        prior_shape_idxs: Sequence[Sequence[int]],
-        loss_func: YOLOLoss,
-        spatial_range: float,
-        size_range: float,
+        spatial_range: float = 5.0,
+        size_range: float = 4.0,
+        dynamic_k_topk: int = 10,
         ignore_bg_threshold: float = 0.7,
     ) -> None:
-        self.prior_shapes_per_level = [[prior_shapes[idx] for idx in idxs] for idxs in prior_shape_idxs]
-        self.loss_func = loss_func
         self.spatial_range = spatial_range
         self.size_range = size_range
+        self.dynamic_k_topk = dynamic_k_topk
         self.ignore_bg_threshold = ignore_bg_threshold
 
-    def __call__(
-        self,
-        preds: Sequence[list[PredictionDict]],
-        targets: PackedTargetDict,
-        image_size: Tensor,
-        input_is_normalized: bool = False,
-    ) -> SparseMatchingResult:
+    def __call__(self, anchor_preds: AnchorPredictions, targets: PackedTargetDict) -> DenseMatchingResult:
         """Assigns targets across all feature levels for every image in the batch.
 
         Args:
-            preds: For each detection level, the per-image grid predictions returned by
-                :meth:`PriorShapeLevelPredictions.as_grid`.
+            anchor_preds: Predictions and anchor geometry of all feature levels.
             targets: Packed training targets for the whole batch.
-            image_size: Input image width and height.
-            input_is_normalized: The predicted confidences and class probabilities have been normalized by logistic
-                activation. This is used by the Darknet configurations of Scaled-YOLOv4.
 
         Returns:
-            One assignment per image, whose foreground indices address the concatenated anchors of all levels.
+            Dense assignments for the whole batch.
 
         """
-        image_targets = split_targets(targets)
-        images = [
-            self._match_image([level[image_idx] for level in preds], targets_i, image_size, input_is_normalized)
-            for image_idx, targets_i in enumerate(image_targets)
-        ]
-        return SparseMatchingResult(images)
+        [result] = self._match(anchor_preds, targets, (self.spatial_range,))
+        return result
 
-    def _match_image(
-        self, level_preds: Sequence[PredictionDict], targets: TargetDict, image_size: Tensor, input_is_normalized: bool
-    ) -> ImageMatch:
-        candidate_boxes: list[Tensor] = []
-        candidate_confidences: list[Tensor] = []
-        candidate_classprobs: list[Tensor] = []
-        inside_matrices: list[Tensor] = []
-        candidate_indices: list[Tensor] = []
-        level_boxes: list[Tensor] = []
-        offset = 0
-        for prior_shapes, preds in zip(self.prior_shapes_per_level, level_preds, strict=True):
-            height, width, boxes_per_cell, _ = preds["boxes"].shape
-            prior_mask, anchor_inside_target = self._get_prior_mask(
-                prior_shapes, targets, image_size, width, height, boxes_per_cell
-            )
-            candidate_boxes.append(preds["boxes"][prior_mask])
-            candidate_confidences.append(preds["confidences"][prior_mask])
-            candidate_classprobs.append(preds["classprobs"][prior_mask])
-            inside_matrices.append(anchor_inside_target)
-            candidate_indices.append(prior_mask.reshape(-1).nonzero(as_tuple=True)[0] + offset)
-            level_boxes.append(preds["boxes"].reshape(-1, 4))
-            offset += preds["confidences"].numel()
+    def match_with_aux(
+        self, anchor_preds: AnchorPredictions, targets: PackedTargetDict
+    ) -> tuple[DenseMatchingResult, DenseMatchingResult]:
+        """Assigns targets for a lead head and an auxiliary head, using the lead head predictions.
 
-        candidate_preds: PredictionDict = {
-            "boxes": torch.cat(candidate_boxes),
-            "confidences": torch.cat(candidate_confidences),
-            "classprobs": torch.cat(candidate_classprobs),
-        }
-        anchor_inside_target = torch.cat(inside_matrices)
-        pooled_indices = torch.cat(candidate_indices)
-        pooled_boxes = torch.cat(level_boxes)
-
-        losses, ious = self.loss_func.pairwise_costs(candidate_preds, targets, input_is_normalized=input_is_normalized)
-        costs = losses.overlap + losses.confidence + losses.classification
-        costs += 100000.0 * ~anchor_inside_target
-        pred_mask, target_selector = _sim_ota_match(costs, ious)
-
-        # The matched anchors in pooled flat order match the target selector returned by SimOTA.
-        foreground = pooled_indices[pred_mask]
-
-        # Every anchor of every level is supervised as background unless it overlaps a target significantly or was
-        # matched to a target.
-        background = iou_below(pooled_boxes, targets["boxes"], self.ignore_bg_threshold)
-        background[foreground] = False
-
-        return ImageMatch(
-            foreground=foreground,
-            background=background,
-            target_boxes=targets["boxes"][target_selector],
-            target_labels=targets["labels"][target_selector],
-        )
-
-    def _get_prior_mask(
-        self,
-        prior_shapes: PRIOR_SHAPES,
-        targets: TargetDict,
-        image_size: Tensor,
-        grid_width: int,
-        grid_height: int,
-        boxes_per_cell: int,
-    ) -> tuple[Tensor, Tensor]:
-        """Creates a mask for selecting the "center prior" anchors.
-
-        In the first step we restrict ourselves to the grid cells whose center is inside or close enough to one or more
-        targets.
+        The candidate area of the auxiliary head is one grid cell wider than the candidate area of the lead head, as in
+        YOLOv7.
 
         Args:
-            prior_shapes: The prior box dimensions used by this feature level.
-            targets: Training targets for a single image.
-            image_size: Input image width and height.
-            grid_width: Width of the feature grid.
-            grid_height: Height of the feature grid.
-            boxes_per_cell: Number of boxes that will be predicted per feature grid cell.
+            anchor_preds: Predictions and anchor geometry of all feature levels of the lead head.
+            targets: Packed training targets for the whole batch.
 
         Returns:
-            Two masks, a ``[grid_height, grid_width, boxes_per_cell]`` mask for selecting anchors that are close and
-            similar in shape to a target, and an ``[anchors, targets]`` matrix that indicates which targets are inside
-            those anchors.
+            Dense assignments for the lead head and for the auxiliary head.
 
         """
-        # This multiplier scales feature map coordinates to image coordinates.
-        grid_size = torch.tensor([grid_width, grid_height], device=targets["boxes"].device)
-        grid_to_image = torch.true_divide(image_size, grid_size)
+        lead_result, aux_result = self._match(anchor_preds, targets, (self.spatial_range, self.spatial_range + 1.0))
+        return lead_result, aux_result
 
-        # Convert target boxes to center coordinates and dimensions.
-        xywh = box_convert(targets["boxes"], in_fmt="xyxy", out_fmt="cxcywh")
-        xy = xywh[:, :2]
-        wh = xywh[:, 2:]
+    # Matching decisions are discrete and only determine which predictions train against which targets; save memory by
+    # not retaining an autograd graph.
+    @torch.no_grad()
+    def _match(
+        self, anchor_preds: AnchorPredictions, targets: PackedTargetDict, spatial_ranges: Sequence[float]
+    ) -> list[DenseMatchingResult]:
+        """Assigns targets once for each candidate area size, sharing the assignment costs.
 
-        # Create a [boxes_per_cell, targets] tensor for selecting prior shapes that are close enough to the target
-        # dimensions.
-        prior_wh = torch.tensor(prior_shapes, device=targets["boxes"].device)
-        shape_selector = box_size_ratio(prior_wh, wh) < self.size_range
+        Args:
+            anchor_preds: Predictions and anchor geometry of all feature levels.
+            targets: Packed training targets for the whole batch.
+            spatial_ranges: Sizes of the candidate areas in grid cells.
 
-        # Create a [grid_cells, targets] tensor for selecting spatial locations that are inside target bounding boxes.
-        centers = grid_centers(grid_size).view(-1, 2) * grid_to_image
-        inside_selector = is_inside_box(centers, targets["boxes"])
+        Returns:
+            For each spatial range, dense assignments for the whole batch.
 
-        # Combine the above selectors into a [grid_cells, boxes_per_cell, targets] tensor for selecting anchors that are
-        # inside target bounding boxes and close enough shape.
-        inside_selector = inside_selector[:, None, :].repeat(1, boxes_per_cell, 1)
-        inside_selector = torch.logical_and(inside_selector, shape_selector)
+        """
+        preds = anchor_preds.preds
+        padded = pad_targets(targets)
+        costs, ious = _sim_ota_costs(preds, {"boxes": padded.boxes, "labels": padded.labels})
+        background = ious.masked_fill(~padded.mask[:, None], -torch.inf).amax(2) <= self.ignore_bg_threshold
 
-        # Set the width and height of all target bounding boxes to self.range grid cells and create a selector for
-        # anchors that are now inside the boxes. If a small target has no anchors inside its bounding box, it will be
-        # matched to one of these anchors, but a high penalty will ensure that anchors that are inside the bounding box
-        # will be preferred.
-        wh = self.spatial_range * grid_to_image * torch.ones_like(xy)
-        xywh = torch.cat((xy, wh), -1)
-        boxes = box_convert(xywh, in_fmt="cxcywh", out_fmt="xyxy")
-        close_selector = is_inside_box(centers, boxes)
+        # Create a [batch_size, N, max_targets] tensor for selecting the anchors whose prior shape is close enough to
+        # the target dimensions. Exclude padding explicitly. Without prior shapes, candidates are selected by
+        # location only.
+        xywh = box_convert(padded.boxes, in_fmt="xyxy", out_fmt="cxcywh")
+        xy = xywh[..., :2]
+        shape_selector = padded.mask[:, None]
+        if anchor_preds.prior_shapes is not None:
+            shape_selector = shape_selector & (
+                box_size_ratio(anchor_preds.prior_shapes[:, None], xywh[:, None, :, 2:]) < self.size_range
+            )
 
-        # Create a [grid_cells, boxes_per_cell, targets] tensor for selecting anchors that are spatially close to a
-        # target and whose shape is close enough to the target.
-        close_selector = close_selector[:, None, :].repeat(1, boxes_per_cell, 1)
-        close_selector = torch.logical_and(close_selector, shape_selector)
+        results = []
+        for spatial_range in spatial_ranges:
+            # Set the width and height of all target bounding boxes to `spatial_range` grid cells and select nearby
+            # anchors with a compatible prior shape.
+            half_wh = spatial_range * anchor_preds.strides[:, None] / 2
+            close_boxes = torch.cat((xy[:, None] - half_wh, xy[:, None] + half_wh), -1)
+            close_selector = is_inside_box(anchor_preds.anchor_points[:, None], close_boxes) & shape_selector
 
-        mask = torch.logical_or(inside_selector, close_selector).sum(-1) > 0
-        mask = mask.view(grid_height, grid_width, boxes_per_cell)
-        inside_selector = inside_selector.view(grid_height, grid_width, boxes_per_cell, -1)
-        return mask, inside_selector[mask]
+            # YOLOv7 restricts the candidate set to nearby anchors; unlike YOLOX, it does not add a per-target
+            # geometry penalty for candidates that are outside that target's center region.
+            candidates = close_selector.any(2)
+            candidate_costs = costs.masked_fill(~candidates[..., None] | ~padded.mask[:, None], torch.inf)
 
-
-@dataclass(frozen=True)
-class _DenseImageMatch:
-    foreground: Tensor
-    background: Tensor
-    target_boxes: Tensor
-    target_labels: Tensor
-    assignment_weights: Tensor
+            foreground, target_idxs = _sim_ota_match(candidate_costs, ious, self.dynamic_k_topk)
+            target_boxes, target_labels = padded.select(target_idxs)
+            results.append(
+                DenseMatchingResult(
+                    foreground=foreground,
+                    background=background & ~foreground,
+                    target_boxes=target_boxes,
+                    target_labels=target_labels,
+                    assignment_weights=foreground.to(target_boxes.dtype),
+                )
+            )
+        return results
 
 
 class TALMatching:
     """Selects which anchors are used to predict each target using task-aligned matching.
 
-    This matcher uses the same alignment idea as Ultralytics YOLOv8 TAL: class confidence and IoU are combined into a
-    task-aligned score. For each target, the top-k predictions (by the alignment score) are selected from those whose
-    anchor point lies inide the target box (possibly expanded to the minimum candidate box size). The original target
+    This matcher uses the same alignment idea as Ultralytics YOLOv8 TAL: class confidence and overlap are combined into
+    a task-aligned score. For each target, the top-k predictions (by the alignment score) are selected from those whose
+    anchor point lies inside the target box (possibly expanded to the minimum candidate box size). The original target
     box is used to calculate overlaps and regression targets.
 
     Task-aligned matching selects the top candidates across all feature levels at once, so it is global: native
-    architectures prepare the concatenated predictions and anchor points in their detection head before calling this
-    matcher. It is therefore not usable in the per-level path of Darknet configurations, which process one detection
-    layer at a time.
+    architectures concatenate the predictions and anchor geometry of all levels before calling this matcher. It is
+    therefore not usable in the per-level path of Darknet configurations, which process one detection layer at a time.
+    The prior shapes are not used, so it works with heads both with and without prior shapes.
 
     The assignment weight sum is the sum of normalized alignment scores for the matched foreground anchors.
 
     Args:
         topk: Number of anchors to select per target.
         alpha: Exponent for the classification score in the alignment metric.
-        beta: Exponent for IoU in the alignment metric.
-        overlap_func: Function that computes the pairwise ``[predictions, targets]`` overlaps used both for matching
-            and for the background decision. Defaults to IoU; the distributional-distance head passes complete IoU.
+        beta: Exponent for overlap in the alignment metric.
+        overlap_func: The overlap measure used both for matching and for the background decision.
         ignore_bg_threshold: A non-foreground point is supervised as background unless its best overlap with a target
             exceeds this threshold. Defaults to 1.0, meaning that every non-foreground point is supervised as
             background.
@@ -620,7 +593,7 @@ class TALMatching:
         topk: int = 10,
         alpha: float = 0.5,
         beta: float = 6.0,
-        overlap_func: Callable[[Tensor, Tensor], Tensor] = complete_box_iou,
+        overlap_func: OverlapFunc = "ciou",
         ignore_bg_threshold: float = 1.0,
         eps: float = 1e-9,
         min_candidate_box_size: float = 16.0,
@@ -633,134 +606,43 @@ class TALMatching:
         self.ignore_bg_threshold = ignore_bg_threshold
         self.eps = eps
 
-    def __call__(
-        self, preds: PREDICTIONS, targets: PackedTargetDict, anchor_points: Tensor, input_is_normalized: bool = False
-    ) -> MatchingResult:
+    @torch.no_grad()
+    def __call__(self, anchor_preds: AnchorPredictions, targets: PackedTargetDict) -> DenseMatchingResult:
         """Selects predictions for a batch using task-aligned matching.
 
-        Task-aligned matching is global, so ``anchor_points`` (the candidate centers of every feature level) must be
-        given by the caller. Native architectures prepare them in their detection head. Per-level matching, as used by
-        the Darknet path, is not supported.
-
         Args:
-            preds: Predictions for each image, concatenated across all feature levels.
-            targets: Training targets for each image.
-            anchor_points: Candidate centers in image coordinates for every prediction.
-            input_is_normalized: The predicted confidences and class probabilities have been normalized by logistic
-                activation. If ``False``, class probabilities are logits and are normalized with sigmoid for TAL
-                assignment scores only; the original logits remain available for loss calculation.
-
+            anchor_preds: Batched predictions and anchor geometry of all feature levels.
+            targets: Packed training targets for the whole batch.
         Returns:
-            Fixed-shape assignments for the whole batch.
+            Dense assignments for the whole batch.
 
         """
-        num_preds = preds[0]["boxes"].numel() // 4
-        num_classes = preds[0]["classprobs"].shape[-1]
+        preds = anchor_preds.preds
+        pred_probs = preds["class_logits"].sigmoid()
+        padded = pad_targets(targets)
+        if padded.labels.ndim == pred_probs.ndim and padded.labels.dtype != torch.bool:
+            raise ValueError("Class-mask targets must use the bool dtype.")
 
-        if anchor_points.shape != (num_preds, 2):
-            raise ValueError(f"Expected {num_preds} anchor points, got shape {tuple(anchor_points.shape)}.")
+        # Select the anchors that are inside the target boxes. Small target boxes are expanded to the minimum candidate
+        # box size. Pad the edges rather than recomputing the boxes, so edges that need no padding stay exact.
+        target_wh = padded.boxes[..., 2:] - padded.boxes[..., :2]
+        padding = (self.min_candidate_box_size - target_wh).clamp(min=0) / 2
+        candidate_boxes = torch.cat((padded.boxes[..., :2] - padding, padded.boxes[..., 2:] + padding), -1)
+        inside_selector = is_inside_box(anchor_preds.anchor_points[:, None], candidate_boxes[:, None])
 
-        # Flatten the spatial and anchor dimensions, then stack predictions so that TAL can process the whole batch.
-        pred_boxes = torch.stack([pred["boxes"].reshape(-1, 4) for pred in preds])
-        pred_probs = torch.stack([pred["classprobs"].reshape(-1, num_classes) for pred in preds])
-        if not input_is_normalized:
-            pred_probs = pred_probs.sigmoid()
-        # Matching is a non-differentiable assignment. Detaching the predictions keeps gradients out of the discrete
-        # top-k selection and frees the large [batch_size, N, max_targets] intermediates before backward.
-        pred_boxes = pred_boxes.detach()
-        pred_probs = pred_probs.detach()
-
-        counts = targets["counts"]
-        packed_boxes = targets["boxes"]
-        packed_labels = targets["labels"]
-
-        # Process each image independently to reduce peak memory consumption. The [N, max_targets] intermediates inside
-        # complete_box_iou scale with the target count of one image.
-        image_results: list[_DenseImageMatch] = []
-        target_start = 0
-        for image_idx, count in enumerate(counts):
-            image_results.append(
-                self._match_image(
-                    pred_boxes[image_idx],
-                    pred_probs[image_idx],
-                    packed_boxes[target_start : target_start + count],
-                    packed_labels[target_start : target_start + count],
-                    anchor_points,
-                )
-            )
-            target_start += count
-
-        return DenseMatchingResult(
-            foreground=torch.stack([result.foreground for result in image_results]),
-            background=torch.stack([result.background for result in image_results]),
-            target_boxes=torch.stack([result.target_boxes for result in image_results]),
-            target_labels=torch.stack([result.target_labels for result in image_results]),
-            assignment_weights=torch.stack([result.assignment_weights for result in image_results]),
-        )
-
-    def _match_image(
-        self,
-        pred_boxes: Tensor,
-        pred_probs: Tensor,
-        target_boxes: Tensor,
-        target_labels: Tensor,
-        anchor_points: Tensor,
-    ) -> _DenseImageMatch:
-        """Matches all predictions and targets for one image.
-
-        Args:
-            pred_boxes: Predicted boxes shaped ``[predictions, 4]``.
-            pred_probs: Predicted class probabilities shaped ``[predictions, classes]``.
-            target_boxes: Ground-truth boxes shaped ``[targets, 4]``.
-            target_labels: Ground-truth class indices shaped ``[targets]`` or class masks shaped
-                ``[targets, classes]``.
-            anchor_points: Candidate centers in image coordinates shaped ``[predictions, 2]``.
-
-        Returns:
-            Dense foreground and background assignments, matched targets, and assignment weights for one image.
-
-        """
-        num_preds, num_classes = pred_probs.shape
-        num_targets = target_boxes.shape[0]
-        if num_targets == 0:
-            label_shape = (num_preds, num_classes) if target_labels.ndim == 2 else (num_preds,)
-            return _DenseImageMatch(
-                foreground=torch.zeros(num_preds, dtype=torch.bool, device=pred_boxes.device),
-                background=torch.ones(num_preds, dtype=torch.bool, device=pred_boxes.device),
-                target_boxes=pred_boxes.new_zeros(num_preds, 4),
-                target_labels=target_labels.new_zeros(label_shape),
-                assignment_weights=pred_boxes.new_zeros(num_preds),
-            )
-
-        target_boxes = target_boxes.to(pred_boxes.dtype)
-
-        # Pad the edges rather than recomputing the boxes, so edges that need no padding stay exact.
-        padding = (self.min_candidate_box_size - (target_boxes[:, 2:] - target_boxes[:, :2])).clamp(min=0) / 2
-        candidate_boxes = torch.cat((target_boxes[:, :2] - padding, target_boxes[:, 2:] + padding), dim=-1)
-
-        lt = anchor_points[:, None, :] - candidate_boxes[None, :, :2]
-        rb = candidate_boxes[None, :, 2:] - anchor_points[:, None, :]
-        inside_selector = torch.cat((lt, rb), dim=-1).amin(dim=-1) > 0.0
-        overlaps = self.overlap_func(pred_boxes, target_boxes).clamp(min=0)
-        class_scores = _probability_of_labels(pred_probs, target_labels)
+        overlaps = box_overlap(preds["boxes"][:, :, None], padded.boxes[:, None], self.overlap_func).clamp(min=0)
+        class_scores = class_scores_of_targets(pred_probs, padded.labels)
         align_metric = class_scores.pow(self.alpha) * overlaps.pow(self.beta)
-
-        target_mask = torch.ones(1, num_targets, dtype=torch.bool, device=pred_boxes.device)
-        pred_mask, target_sel, weights = _tal_match(
-            align_metric.unsqueeze(0),
-            overlaps.unsqueeze(0),
-            inside_selector.unsqueeze(0),
-            target_mask,
-            self.topk,
-            self.eps,
+        foreground, target_idxs, assignment_weights = _tal_match(
+            align_metric, overlaps, inside_selector, padded.mask, self.topk, self.eps
         )
-        pred_mask = pred_mask.squeeze(0)
-        target_sel = target_sel.squeeze(0)
+        target_boxes, target_labels = padded.select(target_idxs)
 
-        return _DenseImageMatch(
-            foreground=pred_mask,
-            background=(overlaps.amax(dim=1) <= self.ignore_bg_threshold) & ~pred_mask,
-            target_boxes=target_boxes[target_sel],
-            target_labels=target_labels[target_sel],
-            assignment_weights=weights.squeeze(0),
+        best_overlaps = overlaps.masked_fill(~padded.mask[:, None], -torch.inf).amax(2)
+        return DenseMatchingResult(
+            foreground=foreground,
+            background=(best_overlaps <= self.ignore_bg_threshold) & ~foreground,
+            target_boxes=target_boxes,
+            target_labels=target_labels,
+            assignment_weights=assignment_weights,
         )

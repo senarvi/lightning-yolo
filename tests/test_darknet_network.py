@@ -1,4 +1,5 @@
 import warnings
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -13,7 +14,9 @@ from lightning_yolo.darknet_network import (
     _create_shortcut,
     _create_upsample,
 )
+from lightning_yolo.heads import PriorShapeDetectionLayer
 from lightning_yolo.initialization import detection_classprob_bias, detection_confidence_bias
+from lightning_yolo.layers import Conv
 
 
 def test_darknet_network(tmp_path) -> None:
@@ -55,6 +58,59 @@ ignore_thresh=.7
     torch.testing.assert_close(bias[:, :4], torch.zeros_like(bias[:, :4]))
     torch.testing.assert_close(bias[:, 4], torch.full_like(bias[:, 4], detection_confidence_bias()))
     torch.testing.assert_close(bias[:, 5:], torch.full_like(bias[:, 5:], detection_classprob_bias(2)))
+
+
+def test_darknet_network_new_coords(tmp_path: Path) -> None:
+    """Checks that Darknet new_coords moves the output-convolution sigmoid into the detection layer.
+
+    Args:
+        tmp_path: Temporary directory for the Darknet configuration.
+
+    """
+    config_path = tmp_path / "new-coords.cfg"
+    config_path.write_text(
+        """
+[net]
+width=32
+height=32
+channels=3
+
+[convolutional]
+batch_normalize=0
+filters=6
+size=1
+stride=1
+pad=1
+activation=logistic
+
+[yolo]
+mask=0
+anchors=10,12
+classes=1
+new_coords=1
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    network = DarknetNetwork(str(config_path))
+    conv = network.layers[0]
+    detection = network.layers[1]
+    assert isinstance(conv, Conv)
+    assert isinstance(detection, PriorShapeDetectionLayer)
+    assert isinstance(conv.act, nn.Identity)
+    assert detection.shape_transform == "square_sigmoid"
+
+    # With zero weights, these biases make the decoded width/height directly test the new_coords formula.
+    assert conv.conv.bias is not None
+    with torch.no_grad():
+        conv.conv.weight.zero_()
+        conv.conv.bias.zero_()
+        conv.conv.bias[2:4] = torch.tensor([2.0, -1.0])
+    detections, _ = network(torch.zeros((1, 3, 32, 32)))
+
+    expected_wh = torch.tensor([10.0, 12.0]) * torch.square(2 * torch.sigmoid(torch.tensor([2.0, -1.0])))
+    actual_wh = detections[0][0, 0, 2:4] - detections[0][0, 0, :2]
+    torch.testing.assert_close(actual_wh, expected_wh)
 
 
 @pytest.mark.parametrize(

@@ -182,7 +182,8 @@ def _create_activation_module(name: str | None) -> nn.Module:
 def _create_normalization_module(name: str | None, num_channels: int) -> nn.Module:
     """Creates a layer normalization module given its type as a string.
 
-    Group normalization uses always 8 channels. The most common network widths are divisible by this number.
+    Group normalization uses always 8 channels. The most common network widths are divisible by this number. Batch
+    normalization uses the epsilon and momentum of YOLOv5, YOLOv7, YOLOv8, and YOLOX.
 
     Args:
         name: Which layer normalization to use. Can be "batchnorm", "groupnorm", or "none".
@@ -190,7 +191,7 @@ def _create_normalization_module(name: str | None, num_channels: int) -> nn.Modu
 
     """
     if name == "batchnorm":
-        return nn.BatchNorm2d(num_channels, eps=0.001)
+        return nn.BatchNorm2d(num_channels, eps=0.001, momentum=0.03)
     if name == "groupnorm":
         return nn.GroupNorm(8, num_channels, eps=0.001)
     if name == "none" or name is None:

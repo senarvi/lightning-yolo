@@ -1,4 +1,4 @@
-from typing import Any, override
+from typing import override
 
 import torch
 import torch.nn as nn
@@ -13,7 +13,9 @@ from .batching import split_targets
 from .config import LossConfig, MatchingConfig
 from .darknet_network import DarknetNetwork
 from .torch_networks import create_network
-from .types import BATCH, PRIOR_SHAPES, DetectionLoss, PackedTargetDict
+from .types import Batch, DetectionLoss, PackedTargetDict, PriorShapes, ShapeTransform
+
+_MAX_NMS_CANDIDATES = 30_000
 
 
 class YOLO(LightningModule):
@@ -123,6 +125,9 @@ class YOLO(LightningModule):
         xy_scale: Eliminate "grid sensitivity" by scaling the box coordinates by this factor. Using a value > 1.0 helps
             to produce coordinate values close to one. Distributional-distance architectures decode distances from
             anchor points and reject non-default ``xy_scale`` values.
+        shape_transform: Transform applied to predicted width and height: "exp" or "square_sigmoid". Darknet
+            ``new_coords`` layers select "square_sigmoid" automatically. Distributional-distance architectures reject
+            non-default values.
         lr: Learning rate after warmup.
         warmup_epochs: Number of epochs for linear learning rate warmup.
         final_lr_multiplier: Learning rate at the end of training as a fraction of ``lr``.
@@ -143,10 +148,11 @@ class YOLO(LightningModule):
         architecture: str | None = None,
         num_channels: int = 3,
         num_classes: int | None = None,
-        prior_shapes: PRIOR_SHAPES | None = None,
+        prior_shapes: PriorShapes | None = None,
         matching: MatchingConfig | None = None,
         loss: LossConfig | None = None,
         xy_scale: float | None = None,
+        shape_transform: ShapeTransform = "exp",
         lr: float = 0.01,  # noqa: ARG002
         warmup_epochs: float = 3.0,  # noqa: ARG002
         final_lr_multiplier: float = 0.01,  # noqa: ARG002
@@ -174,6 +180,7 @@ class YOLO(LightningModule):
                 matching=matching if matching is not None else MatchingConfig(),
                 loss=loss,
                 xy_scale=xy_scale,
+                shape_transform=shape_transform,
             )
         else:
             if architecture is None:
@@ -189,17 +196,15 @@ class YOLO(LightningModule):
                 matching=matching,
                 loss=loss,
                 xy_scale=xy_scale if xy_scale is not None else 1.0,
+                shape_transform=shape_transform,
             )
 
         self.confidence_threshold = confidence_threshold
         self.nms_threshold = nms_threshold
         self.detections_per_image = detections_per_image
 
-        # TorchMetrics needs 100 in the threshold list for the COCO mAP summary, while the last value controls how
-        # many post-NMS detections are retained for metric computation.
-        thresholds = [1, 100, detections_per_image] if detections_per_image > 100 else [1, 10, 100]
-        self._val_map = MeanAveragePrecision(max_detection_thresholds=thresholds)
-        self._test_map = MeanAveragePrecision(max_detection_thresholds=thresholds)
+        self._val_map = MeanAveragePrecision(backend="faster_coco_eval")
+        self._test_map = MeanAveragePrecision(backend="faster_coco_eval")
 
     @override
     def forward(self, images: Tensor | list[Tensor]) -> Tensor:
@@ -351,7 +356,7 @@ class YOLO(LightningModule):
         return convolution_weights, no_decay
 
     @override
-    def training_step(self, batch: BATCH, batch_idx: int) -> STEP_OUTPUT:
+    def training_step(self, batch: Batch, batch_idx: int) -> STEP_OUTPUT:
         """Computes the training loss.
 
         Args:
@@ -371,7 +376,7 @@ class YOLO(LightningModule):
         return {"loss": losses.total}
 
     @override
-    def validation_step(self, batch: BATCH, batch_idx: int) -> STEP_OUTPUT | None:
+    def validation_step(self, batch: Batch, batch_idx: int) -> STEP_OUTPUT | None:
         """Evaluates a batch of data from the validation set.
 
         Args:
@@ -408,7 +413,7 @@ class YOLO(LightningModule):
         self._val_map.reset()
 
     @override
-    def test_step(self, batch: BATCH, batch_idx: int) -> STEP_OUTPUT | None:
+    def test_step(self, batch: Batch, batch_idx: int) -> STEP_OUTPUT | None:
         """Evaluates a batch of data from the test set.
 
         Args:
@@ -445,7 +450,7 @@ class YOLO(LightningModule):
         self._test_map.reset()
 
     @override
-    def predict_step(self, batch: BATCH, batch_idx: int, dataloader_idx: int = 0) -> list[dict[str, Tensor]]:
+    def predict_step(self, batch: Batch, batch_idx: int, dataloader_idx: int = 0) -> list[dict[str, Tensor]]:
         """Feeds a batch of images to the network and returns the detected bounding boxes, confidence scores, and class
         labels.
 
@@ -505,12 +510,12 @@ class YOLO(LightningModule):
         have an IoU greater than the NMS threshold with a higher scoring box.
 
         The returned detections are sorted by descending confidence. The items of the dictionaries are as follows:
-        - boxes (``Tensor[batch_size, N, 4]``): detected bounding box `(x1, y1, x2, y2)` coordinates
-        - scores (``Tensor[batch_size, N]``): detection confidences
-        - labels (``Int64Tensor[batch_size, N]``): the predicted class IDs
+        - boxes: detected bounding box `(x1, y1, x2, y2)` coordinates, shaped ``[N, 4]``
+        - scores: detection confidences, shaped ``[N]``
+        - labels: predicted class IDs, shaped ``[N]``
 
         Args:
-            preds: A tensor of detected bounding boxes and their attributes.
+            preds: A tensor of bounding boxes, objectness probabilities, and class probabilities.
             confidence_threshold: Remove bounding boxes whose confidence score is not higher than this threshold.
 
         Returns:
@@ -519,14 +524,28 @@ class YOLO(LightningModule):
         """
 
         def process(boxes: Tensor, confidences: Tensor, classprobs: Tensor) -> dict[str, Tensor]:
+            """Filters predictions for one image.
+
+            Args:
+                boxes: Predicted bounding boxes.
+                confidences: Per-box objectness probabilities.
+                classprobs: Per-box class probabilities.
+
+            Returns:
+                Filtered boxes, confidence scores, and class labels.
+
+            """
             scores = classprobs * confidences[..., None]
 
-            # Select predictions with high scores. If a prediction has a high score for more than one class, it will be
-            # duplicated.
             idxs, labels = (scores > confidence_threshold).nonzero().T
             boxes = boxes[idxs]
             scores = scores[idxs, labels]
 
+            if scores.numel() > _MAX_NMS_CANDIDATES:
+                top_idxs = scores.argsort(descending=True)[:_MAX_NMS_CANDIDATES]
+                boxes = boxes[top_idxs]
+                scores = scores[top_idxs]
+                labels = labels[top_idxs]
             keep = batched_nms(boxes, scores, labels, self.nms_threshold)
             keep = keep[: self.detections_per_image]
             return {"boxes": boxes[keep], "scores": scores[keep], "labels": labels[keep]}
@@ -534,22 +553,38 @@ class YOLO(LightningModule):
         return [process(p[..., :4], p[..., 4], p[..., 5:]) for p in preds]
 
     def process_targets(self, targets: PackedTargetDict) -> list[dict[str, Tensor]]:
-        """Duplicates multi-label targets to create one target for each label.
+        """Duplicates multi-label targets to create one target for each label and preserves crowd flags.
 
         Args:
-            targets: List of target dictionaries. Each dictionary must contain "boxes" and "labels". "labels" is either
-                a one-dimensional list of class IDs, or a two-dimensional boolean class map.
+            targets: Packed targets containing boxes and labels, with optional ``iscrowd`` flags. Labels are either
+                class IDs or a two-dimensional boolean class map.
 
         Returns:
             Single-label targets. A list of target dictionaries, one for each image.
 
         """
 
-        def process(boxes: Tensor, labels: Tensor, **other: Any) -> dict[str, Any]:
+        def process(boxes: Tensor, labels: Tensor, iscrowd: Tensor | None = None) -> dict[str, Tensor]:
+            """Converts one image's packed targets and keeps iscrowd flags aligned with duplicated labels.
+
+            Args:
+                boxes: Target boxes shaped ``[N, 4]``.
+                labels: Class IDs shaped ``[N]`` or a class mask shaped ``[N, classes]``.
+                iscrowd: Optional crowd flags shaped ``[N]``.
+
+            Returns:
+                Per-image target boxes and labels, including optional crowd flags.
+
+            """
             if labels.ndim == 2:
                 idxs, labels = labels.nonzero().T
                 boxes = boxes[idxs]
-            return {"boxes": boxes, "labels": labels, **other}
+                if iscrowd is not None:
+                    iscrowd = iscrowd[idxs]
+            result = {"boxes": boxes, "labels": labels}
+            if iscrowd is not None:
+                result["iscrowd"] = iscrowd
+            return result
 
         return [process(**target) for target in split_targets(targets)]
 

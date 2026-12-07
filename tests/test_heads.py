@@ -14,6 +14,7 @@ from lightning_yolo.heads import (
 )
 from lightning_yolo.loss import YOLOLoss
 from lightning_yolo.target_matching import HighestIoUMatching, SimOTAMatching
+from lightning_yolo.types import ShapeTransform
 
 
 class FixedOutput(nn.Module):
@@ -33,20 +34,67 @@ def test_prior_shape_detection_layer() -> None:
         matching_func=HighestIoUMatching(prior_shapes, [0, 1]),
         loss_func=YOLOLoss("ciou"),
     )
-    x = torch.randn(1, 14, 2, 2)
+    x = torch.randn(1, 14, 2, 2, requires_grad=True)
     image_size = torch.tensor([64, 64])
     level = layer(x, image_size)
     preds = level.as_grid()
 
-    assert level.detections.shape == (1, 8, 7)
+    output_predictions = level.as_output()
+    assert output_predictions.shape == (1, 8, 7)
     assert len(preds) == 1
     assert preds[0]["boxes"].shape == (2, 2, 2, 4)
     assert preds[0]["confidences"].shape == (2, 2, 2)
-    assert preds[0]["classprobs"].shape == (2, 2, 2, 2)
-    assert torch.isfinite(level.detections).all()
+    assert preds[0]["class_logits"].shape == (2, 2, 2, 2)
+    assert torch.isfinite(output_predictions).all()
+
+    # The anchors are ordered by grid cell, and the anchors of a grid cell by prior shape.
+    anchor_preds = level.preds
+    torch.testing.assert_close(output_predictions[..., :4], anchor_preds.preds["boxes"])
+    torch.testing.assert_close(output_predictions[..., 4], anchor_preds.preds["confidences"].sigmoid())
+    torch.testing.assert_close(output_predictions[..., 5:], anchor_preds.preds["class_logits"].sigmoid())
+    output_predictions.sum().backward()
+    assert x.grad is not None
+    assert torch.isfinite(x.grad).all()
+    assert torch.equal(anchor_preds.prior_shapes, torch.tensor(prior_shapes, dtype=torch.float32).repeat(4, 1))
+    expected_points = torch.tensor([[16.0, 16.0], [16.0, 16.0], [48.0, 16.0], [48.0, 16.0]])
+    assert torch.equal(anchor_preds.anchor_points[:4], expected_points)
+    assert torch.equal(anchor_preds.strides, torch.full((8, 2), 32.0))
+
+
+@pytest.mark.parametrize(
+    ("shape_transform", "expected_width", "expected_height"),
+    [
+        ("exp", 10 * torch.exp(torch.tensor(2.0)).item(), 12 * torch.exp(torch.tensor(-1.0)).item()),
+        (
+            "square_sigmoid",
+            10 * torch.square(2 * torch.sigmoid(torch.tensor(2.0))).item(),
+            12 * torch.square(2 * torch.sigmoid(torch.tensor(-1.0))).item(),
+        ),
+    ],
+)
+def test_prior_shape_detection_layer_shape_transform(
+    shape_transform: ShapeTransform, expected_width: float, expected_height: float
+) -> None:
+    """Checks the supported width/height logit decoders."""
+    layer = PriorShapeDetectionLayer(
+        num_classes=1,
+        prior_shapes=[(10, 12)],
+        matching_func=None,
+        loss_func=YOLOLoss("ciou"),
+        shape_transform=shape_transform,
+    )
+    logits = torch.zeros((1, 6, 1, 1))
+    logits[:, 2] = 2
+    logits[:, 3] = -1
+
+    boxes = layer(logits, torch.tensor([32.0, 32.0])).preds.preds["boxes"]
+
+    torch.testing.assert_close(boxes[0, 0, 2] - boxes[0, 0, 0], torch.tensor(expected_width))
+    torch.testing.assert_close(boxes[0, 0, 3] - boxes[0, 0, 1], torch.tensor(expected_height))
 
 
 def test_create_prior_shape_detection_head() -> None:
+    """Checks that a SimOTA head assigns targets once across all levels and backpropagates the loss."""
     head = create_prior_shape_detection_head(
         [(8, 8), (16, 16)], [range(0, 1), range(1, 2)], num_classes=2, matching=MatchingConfig(algorithm="simota")
     )
@@ -69,9 +117,11 @@ def test_create_prior_shape_detection_head() -> None:
 
 
 def test_create_prior_shape_detection_head_with_aux() -> None:
+    """Checks that a SimOTA head with an auxiliary head returns lead and auxiliary losses with gradients."""
     head = create_prior_shape_detection_head_with_aux(
         [(8, 8), (16, 16)], [range(0, 1), range(1, 2)], num_classes=2, matching=MatchingConfig(algorithm="simota")
     )
+    assert isinstance(head.matching_func, SimOTAMatching)
 
     # One anchor per cell and two classes give (5 + 2) = 7 output channels per level.
     features = [torch.randn(1, 7, 4, 4, requires_grad=True), torch.randn(1, 7, 2, 2, requires_grad=True)]
@@ -115,20 +165,23 @@ def test_distributional_distance_detection_head_predict(dtype: torch.dtype) -> N
     ]
     with torch.autocast("cpu", dtype=dtype, enabled=dtype != torch.float32):
         output = head.predict(features, torch.tensor([640.0, 640.0]))
+        output_predictions = output.as_output()
 
     # Keep decoding and downstream geometry in float32 even when convolution outputs use reduced precision.
-    assert output.detections.dtype == torch.float32
+    assert output_predictions.dtype == torch.float32
     assert output.dfl_logits.dtype == torch.float32
-    assert output.class_logits.dtype == torch.float32
-    assert output.detections.shape == (1, 8400, 7)
+    assert output.preds.preds["class_logits"].dtype == torch.float32
+    assert output_predictions.shape == (1, 8400, 7)
     assert output.dfl_logits.shape == (1, 8400, 16)
-    assert output.class_logits.shape == (1, 8400, 2)
-    assert output.anchor_points.shape == (8400, 2)
-    assert output.strides.shape == (8400, 1)
-    torch.testing.assert_close(output.detections[..., 4], torch.ones_like(output.detections[..., 4]))
-    torch.testing.assert_close(output.detections[..., 5:], output.class_logits.sigmoid())
-    assert torch.isfinite(output.detections).all()
-    (output.detections.sum() + output.dfl_logits.sum()).backward()
+    assert output.preds.preds["class_logits"].shape == (1, 8400, 2)
+    assert output.preds.anchor_points.shape == (8400, 2)
+    assert output.preds.strides.shape == (8400, 2)
+    assert output.preds.prior_shapes is None
+    torch.testing.assert_close(output_predictions[..., :4], output.preds.preds["boxes"])
+    torch.testing.assert_close(output_predictions[..., 4], torch.ones_like(output_predictions[..., 4]))
+    torch.testing.assert_close(output_predictions[..., 5:], output.preds.preds["class_logits"].sigmoid())
+    assert torch.isfinite(output_predictions).all()
+    (output_predictions.sum() + output.dfl_logits.sum()).backward()
     assert all(feature.grad is not None for feature in features)
     assert all(torch.isfinite(feature.grad).all() for feature in features if feature.grad is not None)
 
@@ -154,7 +207,7 @@ def test_distributional_distance_detection_head_predict(dtype: torch.dtype) -> N
     expected_boxes = torch.cat([level.permute(0, 2, 3, 1).reshape(1, -1, 8) for level in raw_boxes], dim=1)
     expected_classes = torch.cat([level.permute(0, 2, 3, 1).reshape(1, -1, 1) for level in raw_classes], dim=1)
     torch.testing.assert_close(flattened_output.dfl_logits, expected_boxes)
-    torch.testing.assert_close(flattened_output.class_logits, expected_classes)
+    torch.testing.assert_close(flattened_output.preds.preds["class_logits"], expected_classes)
 
 
 def test_distributional_distance_detection_head_initialize_output_biases() -> None:
@@ -180,21 +233,6 @@ def test_create_distributional_distance_detection_head() -> None:
     assert head.loss_func.class_multiplier == 3.0
     assert head.loss_func.dfl_multiplier == 4.0
     assert head.loss_func.num_dfl_bins == 8
-
-
-def test_distributional_distance_detection_head_geometry_cache() -> None:
-    head = DistributionalDistanceDetectionHead([8, 8, 8], num_classes=2, num_dfl_bins=4)
-    head.eval()
-    image_size = torch.tensor([16.0, 16.0])
-    features = [torch.randn(1, 8, 2, 2), torch.randn(1, 8, 1, 1), torch.randn(1, 8, 1, 1)]
-    changed_features = [torch.randn(1, 8, 4, 4), torch.randn(1, 8, 2, 2), torch.randn(1, 8, 1, 1)]
-
-    first = head.predict(features, image_size)
-    second = head.predict(features, image_size)
-    third = head.predict(changed_features, torch.tensor([32.0, 32.0]))
-
-    assert first.anchor_points is second.anchor_points
-    assert third.anchor_points.shape[0] == 21
 
 
 def test_dfl_expectation() -> None:

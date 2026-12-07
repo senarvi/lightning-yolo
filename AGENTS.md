@@ -18,6 +18,11 @@ merely works.
 - **Maintain consistency across equivalent abstractions.** When a change improves an interface, ownership boundary, or
   naming pattern in one part of the project, carry that consistency through the corresponding code paths unless there is
   a clear reason not to. Avoid leaving parallel implementations with needlessly different structure.
+- **Avoid redundant representations and parameters.** Keep a single source of truth; derive inexpensive
+  representations, share common logic, and remove redundant parameters or conversions.
+- **Use precise names.** Distinguish logits from probabilities, indices from masks, and pixel from grid coordinates.
+- **Preserve tensor behavior.** Check shapes, units, dtypes, devices, numerical behavior, and gradients across callers.
+  Benchmark representative workloads when performance may change.
 - **Minimize interfaces and maximize cohesion.** Keep public surfaces small: expose only what callers need, and keep
   related logic together. A function or class should have a single, clear responsibility.
 - **Avoid single-use micro-helpers.** Do not extract tiny helper functions that are called from only one or two places
@@ -25,7 +30,7 @@ merely works.
   or by encapsulating a meaningful, well-named concept. Prefer inlining trivial logic, or designing a general reusable
   function, over a proliferation of narrow one-off helpers.
 
-## Docstrings
+## Documentation
 
 All functions, methods, and classes must have a docstring, including private helpers. Document all arguments and return
 values using the Google-style format already present in the codebase:
@@ -64,6 +69,9 @@ values mean. Examples:
 `(width, height)` ← dimension-order convention
 `N × N`           ← math expression
 ```
+
+Inside a function, add a comment when the reason for a line is not obvious to a reader (e.g. workarounds for numerical
+behavior). Comment code blocks if it helps the reader to follow the algorithm.
 
 ## Unit Test Conventions
 
@@ -115,3 +123,8 @@ For classes whose primary behavior is exposed through `__call__`, use the class 
   fix the type boundary, missing stub, or annotation instead whenever practical. Mypy reports unused ignores.
 - Use `@overload` only when a function's return type genuinely depends on distinct input forms. Keep the concrete
   implementation immediately below the overloads and annotate it with their shared implementation type.
+
+## Domain Terminology
+
+An anchor is a grid point, optionally paired with a prior shape; a prior shape alone is not an anchor. Distinguish
+anchors, prior shapes, and predictions in names and documentation.

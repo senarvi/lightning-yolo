@@ -1,4 +1,6 @@
 from pathlib import Path
+from typing import Literal
+from unittest.mock import Mock
 
 import onnx
 import onnxruntime as ort
@@ -6,7 +8,6 @@ import pytest
 import torch
 from torch import nn
 from torch.optim import SGD
-from torch.optim.lr_scheduler import LinearLR, SequentialLR
 
 import lightning_yolo.yolo as yolo_module
 from lightning_yolo.batching import pack_targets
@@ -80,12 +81,30 @@ def test_yolo_log_losses() -> None:
 
 
 def test_yolo_process_detections(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Checks confidence filtering, multi-label detections, and the NMS candidate limit.
+
+    Args:
+        monkeypatch: Pytest fixture for replacing the NMS operation.
+
+    """
     module = YOLO(architecture="yolov8n", num_classes=2, detections_per_image=2)
     captured: dict[str, torch.Tensor | float] = {}
 
     def fake_batched_nms(
         boxes: torch.Tensor, scores: torch.Tensor, labels: torch.Tensor, nms_threshold: float
     ) -> torch.Tensor:
+        """Captures NMS inputs and preserves candidate order.
+
+        Args:
+            boxes: Candidate bounding boxes.
+            scores: Candidate scores.
+            labels: Candidate class labels.
+            nms_threshold: IoU threshold passed to NMS.
+
+        Returns:
+            Candidate indices in input order.
+
+        """
         captured["boxes"] = boxes
         captured["scores"] = scores
         captured["labels"] = labels
@@ -98,6 +117,7 @@ def test_yolo_process_detections(monkeypatch: pytest.MonkeyPatch) -> None:
             [10.0, 20.0, 30.0, 40.0, 1.0, 0.2, 0.7],
             [50.0, 60.0, 70.0, 80.0, 0.75, 0.8, 0.1],
             [90.0, 100.0, 110.0, 120.0, 1.0, 0.6, 0.6],
+            [130.0, 140.0, 150.0, 160.0, 0.5, 0.4, 0.1],
         ]
     ])
 
@@ -116,6 +136,98 @@ def test_yolo_process_detections(monkeypatch: pytest.MonkeyPatch) -> None:
     torch.testing.assert_close(processed[0]["boxes"], expected_nms_boxes[:2])
     torch.testing.assert_close(processed[0]["scores"], torch.tensor([0.7, 0.6]))
     torch.testing.assert_close(processed[0]["labels"], torch.tensor([1, 0]))
+
+    many_detections = torch.zeros((1, 30_001, 7))
+    many_detections[..., 4] = 1.0
+    many_detections[0, :, 5] = torch.linspace(0.3, 1.0, 30_001)
+    module.process_detections(many_detections, confidence_threshold=0.25)
+    torch.testing.assert_close(captured["scores"], many_detections[0, 1:, 5].flip(0))
+
+
+def test_yolo_process_targets() -> None:
+    """Checks that crowd flags remain aligned when multi-label targets are expanded."""
+    module = YOLO(architecture="yolov8n", num_classes=3)
+    packed_targets = pack_targets([
+        {
+            "boxes": torch.tensor([[1.0, 1.0, 4.0, 4.0], [5.0, 5.0, 8.0, 8.0]]),
+            "labels": torch.tensor([1, 2]),
+            "iscrowd": torch.tensor([0, 1]),
+        },
+        {
+            "boxes": torch.empty((0, 4)),
+            "labels": torch.empty(0, dtype=torch.int64),
+            "iscrowd": torch.empty(0, dtype=torch.int64),
+        },
+    ])
+
+    targets = module.process_targets(packed_targets)
+
+    assert torch.equal(targets[0]["iscrowd"], torch.tensor([0, 1]))
+    assert torch.equal(targets[1]["iscrowd"], torch.empty(0, dtype=torch.int64))
+
+    multi_label_targets = pack_targets([
+        {
+            "boxes": torch.tensor([[1.0, 1.0, 4.0, 4.0], [5.0, 5.0, 8.0, 8.0]]),
+            "labels": torch.tensor([[True, False, True], [False, True, False]]),
+            "iscrowd": torch.tensor([1, 0]),
+        }
+    ])
+    expanded = module.process_targets(multi_label_targets)[0]
+    assert torch.equal(expanded["labels"], torch.tensor([0, 2, 1]))
+    assert torch.equal(expanded["boxes"], multi_label_targets["boxes"][[0, 0, 1]])
+    assert torch.equal(expanded["iscrowd"], torch.tensor([1, 1, 0]))
+
+
+def _check_yolo_evaluation_step(stage: Literal["validation", "test"], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Checks that an evaluation step passes all targets to loss and metrics.
+
+    Args:
+        stage: Evaluation stage to check.
+        monkeypatch: Pytest fixture for replacing loss and metric operations.
+
+    """
+    module = YOLO(architecture="yolov8n", num_classes=2)
+    packed_targets = pack_targets([
+        {
+            "boxes": torch.tensor([[1.0, 1.0, 4.0, 4.0], [5.0, 5.0, 8.0, 8.0]]),
+            "labels": torch.tensor([0, 1]),
+            "iscrowd": torch.tensor([1, 0]),
+        }
+    ])
+    forward_with_losses = Mock(
+        return_value=(torch.zeros((1, 1, 7)), DetectionLoss(torch.zeros(3), ("overlap", "class", "dfl")))
+    )
+    metric_update = Mock()
+    monkeypatch.setattr(module, "_forward_with_losses", forward_with_losses)
+    monkeypatch.setattr(module, "_log_losses", Mock())
+    monkeypatch.setattr(module, "process_detections", Mock(return_value=[]))
+    metric = module._val_map if stage == "validation" else module._test_map
+    monkeypatch.setattr(metric, "update", metric_update)
+
+    batch = (torch.zeros((1, 3, 64, 64)), packed_targets)
+    if stage == "validation":
+        module.validation_step(batch, 0)
+    else:
+        module.test_step(batch, 0)
+
+    forward_with_losses.assert_called_once()
+    metric_update.assert_called_once()
+    loss_targets = forward_with_losses.call_args.args[1]
+    metric_targets = metric_update.call_args.args[1]
+    assert loss_targets["counts"] == [2]
+    assert torch.equal(loss_targets["labels"], torch.tensor([0, 1]))
+    assert torch.equal(loss_targets["iscrowd"], torch.tensor([1, 0]))
+    assert torch.equal(metric_targets[0]["iscrowd"], torch.tensor([1, 0]))
+
+
+def test_yolo_validation_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Checks validation targets passed to loss and metrics."""
+    _check_yolo_evaluation_step("validation", monkeypatch)
+
+
+def test_yolo_test_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Checks test targets passed to loss and metrics."""
+    _check_yolo_evaluation_step("test", monkeypatch)
 
 
 def test_yolo_init_yolov4_bias() -> None:
@@ -154,6 +266,7 @@ def test_yolo_init_yolox_bias() -> None:
 
 
 def test_yolo_get_optimizer() -> None:
+    """Checks the optimizer's weight-decay groups."""
     module = YOLO(architecture="yolov8n", num_classes=2)
 
     optimizer = module._get_optimizer()
@@ -162,27 +275,50 @@ def test_yolo_get_optimizer() -> None:
     assert optimizer.defaults["momentum"] == 0.9
     assert optimizer.defaults["nesterov"] is True
     assert [group["weight_decay"] for group in optimizer.param_groups] == [0.0, 0.0005]
+    no_decay = set(optimizer.param_groups[0]["params"])
+    decay = set(optimizer.param_groups[1]["params"])
+    convolution_weights = {
+        layer.weight for layer in module.modules() if isinstance(layer, nn.Conv2d) and layer.weight.requires_grad
+    }
+    assert decay == convolution_weights
+    assert no_decay.isdisjoint(decay)
+    assert no_decay | decay == {parameter for parameter in module.parameters() if parameter.requires_grad}
 
 
-def test_yolo_get_lr_scheduler() -> None:
-    module = YOLO(architecture="yolov8n", num_classes=2)
+@pytest.mark.parametrize(
+    ("warmup_epochs", "expected_lrs"),
+    [
+        (0.0, (0.01, 0.0084, 0.0052, 0.002)),
+        (3.0, (0.01 / 3, 0.01, 0.006, 0.002)),
+        (10.0, (0.01 / 11, 0.03 / 11, 0.07 / 11, 0.01)),
+    ],
+)
+def test_yolo_get_lr_scheduler(warmup_epochs: float, expected_lrs: tuple[float, ...]) -> None:
+    """Checks linear warmup and decay, including runs without warmup or decay.
+
+    Args:
+        warmup_epochs: Number of warmup epochs.
+        expected_lrs: Expected learning rates at steps 0, 2, 6, and 10.
+
+    """
+    module = YOLO(
+        architecture="yolov8n",
+        num_classes=2,
+        lr=0.01,
+        momentum=0.937,
+        final_lr_multiplier=0.2,
+        warmup_epochs=warmup_epochs,
+    )
     optimizer = module._get_optimizer()
-    total_steps = 2000
-    total_epochs = 10
+    scheduler = module._get_lr_scheduler(optimizer, total_steps=11, total_epochs=10)
 
-    scheduler = module._get_lr_scheduler(optimizer, total_steps, total_epochs)
-
-    assert isinstance(scheduler, SequentialLR)
-    assert all(isinstance(stage, LinearLR) for stage in scheduler._schedulers)
-
-    base_lr = module.hparams["lr"]
-    warmup_steps = round(module.hparams["warmup_epochs"] * total_steps / total_epochs)
-    assert optimizer.param_groups[0]["lr"] == pytest.approx(base_lr / warmup_steps)
-
-    optimizer.step()
-    for _ in range(total_steps - 1):
-        scheduler.step()
-    assert optimizer.param_groups[0]["lr"] == pytest.approx(base_lr * module.hparams["final_lr_multiplier"])
+    assert scheduler is not None
+    for step, expected_lr in zip((0, 2, 6, 10), expected_lrs, strict=True):
+        while scheduler.last_epoch < step:
+            optimizer.step()
+            scheduler.step()
+        assert [group["lr"] for group in optimizer.param_groups] == pytest.approx([expected_lr] * 2)
+        assert all(group["momentum"] == pytest.approx(0.937) for group in optimizer.param_groups)
 
 
 @pytest.mark.parametrize(("architecture", "expected_num_detections"), [("yolov4-tiny", 252), ("yolov8n", 84)])
